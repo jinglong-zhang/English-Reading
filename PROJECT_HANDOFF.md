@@ -1,0 +1,450 @@
+# The Daily Margin：开发与交接文档
+
+最后更新：2026-08-01（Asia/Shanghai）
+
+## 1. 项目目标与当前状态
+
+这是一个仅供个人使用的、手机优先的英文外刊学习 PWA。主要设备是 iPhone，开发和管理设备是 Windows，不依赖 macOS 或原生 iOS 开发。
+
+当前线上版本已经可以：
+
+- 导入单份 PDF，或 1–30 张 JPG/PNG/HEIC 图片。
+- 限制单次原文件与待识别页面合计不超过 25 MiB。
+- 在浏览器中使用 PDF.js 提取文字型 PDF。
+- 对文字不足的扫描页或封面渲染 JPEG，并使用百炼 Qwen OCR。
+- 自动识别标题、清理页眉页脚、恢复英文段落。
+- 自动翻译，不再经过人工校对或确认页。
+- 使用 Qwen TTS 生成逐句音频，并在阅读页逐句播放、高亮和滚动。
+- 显示逐段中文翻译，支持隐藏翻译。
+- 上下文查词、音标、中文语境义、单词发音和生词本。
+- 保存阅读进度、阅读时长、打卡日期和连续天数。
+- 删除文章及其正文、翻译、音频、查词记录和学习进度。
+- 以首次密码登录加一年期 HttpOnly Cookie 保护个人数据和 AI 额度。
+
+线上地址：
+
+<https://foreign-press-reading.daily-margin-reader.workers.dev>
+
+当前已有一篇真实文章处理完成：
+
+- 标题：`Why Some Healthy Habits Still Take So Much Effort`
+- 文章 ID：`01c21eb9-ef29-454e-8ce8-499077d48b38`
+- 17 页、26 个段落、75 个句子。
+- 26/26 段翻译完成，75/75 句音频完成，状态为 `ready`。
+
+## 2. 用户体验与产品决策
+
+当前导入流程刻意压缩为一步：
+
+```text
+选择文件 → 自动上传 → 自动识别 → 自动翻译 → 自动配音 → 自动打开阅读页
+```
+
+以下旧需求已经从主要流程移除：
+
+- 手填标题、来源和日期。
+- 图片排序、旋转和删除确认界面。
+- OCR 后人工校对。
+- “确认后生成翻译和音频”的二次操作。
+
+底层仍保留 `/review` 和 `/confirm` 等兼容接口，但新导入不会使用这些步骤。后续可在确认没有旧数据依赖后清理。
+
+PWA 只缓存应用外壳，不离线缓存文章、原文件、翻译或音频。
+
+## 3. 技术栈
+
+### 前端
+
+- TypeScript
+- React 19
+- React Router
+- Vite
+- `vite-plugin-pwa`
+- PDF.js
+- `heic-to`
+- Lucide 图标
+
+### 服务端与云资源
+
+- Hono
+- Cloudflare Worker，同时承载静态资源、API 和 Queue consumer。
+- Cloudflare D1，保存结构化数据及二进制分块。
+- Cloudflare Queues，执行后台任务。
+- 阿里云百炼，提供 OCR、文本生成和 TTS。
+
+没有使用 R2。该账号创建 R2 时被要求先完成订阅/付款方式验证，因此 v1 改为用 D1 分块保存文件。
+
+## 4. 目录与关键文件
+
+```text
+src/client/
+  App.tsx                 登录门禁、应用布局、路由
+  api.ts                  同源 API 客户端
+  pages/ImportPage.tsx    PDF.js/HEIC 预处理与一步上传
+  pages/ReviewPage.tsx    自动处理进度页；ready 后跳阅读页
+  pages/ReaderPage.tsx    双语阅读、播放、查词和打卡
+  pages/LibraryPage.tsx   文章库
+  pages/VocabularyPage.tsx 生词本
+  pages/SettingsPage.tsx  阅读与预算设置
+  styles.css              全局和移动端样式
+
+src/worker/
+  index.ts                Worker 入口、Session API、静态资源与 Queue
+  auth.ts                 Cookie 登录、Basic/Access 兼容认证
+  routes.ts               REST API
+  queue.ts                extract/translate/voice 后台处理
+  ai.ts                   百炼 OpenAI 兼容接口、OCR 与 TTS
+  objectStore.ts          D1 二进制分块存储
+  budget.ts               用量预留、账本和上海时区
+  stats.ts                连续打卡计算
+  env.ts                  Worker 环境变量类型
+
+src/shared/types.ts       前后端共享类型和文章状态
+migrations/0001_initial.sql
+migrations/0002_d1_object_store.sql
+wrangler.jsonc            Cloudflare 资源与模型配置
+```
+
+## 5. Cloudflare 线上资源
+
+- Cloudflare 登录邮箱：`ldd756156663@gmail.com`
+- Account ID：`e8cbfff0175c7225559981885a722da3`
+- Worker：`foreign-press-reading`
+- workers.dev 账号子域：`daily-margin-reader`
+- D1 数据库：`foreign-press-reading`
+- D1 database ID：`a7dbb2be-bc71-446c-8c70-fdda72f94b10`
+- 主队列：`foreign-press-processing`
+- 主队列 ID：`3463ba50e3c1433b87fce1c84900ab76`
+- 死信队列：`foreign-press-processing-dlq`
+
+Queue consumer 必须保持：
+
+- `max_batch_size: 1`
+- `max_concurrency: 1`
+- `max_retries: 3`
+- `retry_delay: 15`
+
+曾经发生过 Worker 上传成功、但 Queue consumer 未注册，导致任务永远停在 `queued / attempts=0`。排障时首先执行：
+
+```powershell
+npx wrangler queues info foreign-press-processing
+```
+
+应看到 Producer 和 Consumer 都是 `worker:foreign-press-reading`，消费者数量为 1。
+
+## 6. 服务端 Secret 与普通变量
+
+Cloudflare Secret：
+
+- `BAILIAN_API_KEY`
+- `APP_PASSWORD`
+
+两者已在线设置。密码和 API Key 不写入仓库。本次交接时已按用户要求更新登录密码；修改 `APP_PASSWORD` 会让所有已有 Cookie 自动失效，需要重新登录一次。
+
+`wrangler.jsonc` 中的普通变量：
+
+- `BAILIAN_COMPATIBLE_BASE_URL`
+- `BAILIAN_TEXT_MODEL`
+- `BAILIAN_OCR_MODEL`
+- `BAILIAN_TTS_ENDPOINT`
+- `BAILIAN_TTS_MODEL`
+- `BAILIAN_TTS_VOICE_US`
+- `BAILIAN_TTS_VOICE_GB`
+- `ALLOWED_EMAIL`
+- `ENVIRONMENT`
+
+`ACCESS_TEAM_DOMAIN` 与 `ACCESS_AUD` 目前仍是占位值。当前生产认证不依赖 Cloudflare Access，而是依赖 `APP_PASSWORD` 签发的 Cookie；保留 Access JWT 验证代码用于以后可选升级。
+
+注意：百炼 Key 曾经在历史对话中明文出现。用户当时明确选择继续使用，没有轮换。安全上仍建议未来在百炼控制台重新生成专用 Key，再更新 Worker Secret。
+
+## 7. 登录机制
+
+过去使用浏览器 Basic Auth，iPhone 经常重复弹出用户名和密码。现已改成：
+
+1. 静态应用外壳可以公开加载，但所有数据 API 仍受保护。
+2. `POST /api/session` 校验个人密码。
+3. 服务端签发 HMAC-SHA256 Cookie：`daily_margin_session`。
+4. Cookie 属性：`HttpOnly; Secure; SameSite=Lax; Path=/`，有效期一年。
+5. `GET /api/session` 用于前端恢复登录。
+6. `DELETE /api/session` 可清除登录。
+7. API 中间件按 Session Cookie、旧 Basic Auth、Cloudflare Access JWT 的顺序兼容验证。
+
+不能为了省事完全移除认证，否则任何得到 URL 的人都能读取文章并消耗百炼余额。
+
+微信/QQ 登录暂不实现。它们需要开放平台应用、审核、回调域名和额外隐私配置，对单人工具没有收益。
+
+## 8. AI 模型与调用方式
+
+当前全部使用阿里云百炼华北 2（北京）：
+
+- 文本：`qwen3.5-plus`
+- OCR：`qwen3.5-ocr`
+- TTS：`qwen3-tts-flash`
+- 默认美式音色：`Cherry`
+- 默认英式音色映射：`Serena`
+
+文本和 OCR 通过百炼 OpenAI 兼容接口调用；TTS 使用百炼多模态生成接口，并下载返回的音频 URL。
+
+继续使用 `qwen3.5-plus` 的原因：
+
+- 对外刊清理、翻译、结构化 JSON 和语境查词已经足够。
+- 文本费用只占单篇成本约 4%。
+- `qwen3.7-plus` 实时调用更贵；`qwen3.7-max` 即使五折仍明显更贵。
+- DeepSeek V4 Flash 可胜任翻译，但只能替换文本，无法替代 OCR/TTS；按当前用量每月只省几毛钱，还增加一家服务和 JSON 空输出重试风险。
+
+## 9. 后台处理与幂等性
+
+文章状态：
+
+```text
+uploading | extracting | needs_review | queued | translating | voicing | ready | failed
+```
+
+新流程实际使用：
+
+```text
+uploading → extracting → queued → translating → voicing → ready
+```
+
+### Extract
+
+- 页面已有足够文字时，直接使用浏览器提取结果。
+- 无文字页面读取 D1 中的图片并调用 `qwen3.5-ocr`。
+- 每页调用文本模型清理版面。
+- PDF 双栏内容会由客户端标记英文左栏和中文右栏，服务端提示词只保留英文正文。
+- 完成后直接预留预算并投递 translate，不进入人工校对。
+
+### Translate
+
+- 每批最多 4 个段落。
+- 每批结果立即写入 D1。
+- 模型漏掉某个 ID 时，自动对该段单独补译。
+- 重试时只查询 `translation_zh` 为空的段落，不重复整篇翻译。
+- 全部翻译完成后按英文句子拆分，并为每句建立 voice 消息。
+
+### Voice
+
+- 每句话一个幂等 job。
+- Queue 最大并发固定为 1，避免 `qwen3-tts-flash` 429 限流。
+- 临时失败在前三次内保持文章状态 `voicing`，不会立刻向用户显示失败。
+- 所有句子 `audio_status=ready` 后，文章变为 `ready` 并释放预算预留。
+
+任务 ID 形式：
+
+```text
+{articleId}:{step}:{itemId}
+```
+
+用量账本也使用唯一 `idempotency_key`，避免数据库重复记账。注意：模型请求成功但在写账本前崩溃，供应商仍可能实际计费；应用账本只是保护性估算，不是阿里云正式账单。
+
+## 10. D1 数据与对象存储
+
+主要表：
+
+- `users`
+- `settings`
+- `articles`
+- `pages`
+- `paragraphs`
+- `sentences`
+- `jobs`
+- `lookup_cache`
+- `vocabulary`
+- `reading_progress`
+- `checkins`
+- `usage_ledger`
+- `file_objects`
+- `file_chunks`
+
+因为没有 R2，PDF、页面图片和音频被拆成 512 KiB BLOB，写入 `file_chunks`；元数据写入 `file_objects`。数据库字段仍沿用 `original_r2_key`、`r2_key`、`audio_r2_key` 旧命名，但它们目前表示 D1 object key，不代表 R2。
+
+删除文章时，应先删除这些 object keys，再删除 article；其余关系数据由外键级联清理。
+
+## 11. 成本估算
+
+以已完成的 17 页样例为准：
+
+- 英文正文约 11,000 字符。
+- 文本整理、翻译和 OCR 合计约 ¥0.04/篇。
+- `qwen3-tts-flash` 按 ¥0.8/万字符，约 ¥0.88/篇。
+- 总计约 ¥0.92/篇。
+- 每天一篇，30 天约 ¥27–30；考虑查词、较长文章和重试，建议准备 ¥35/月，充值 ¥50 较合适。
+
+应用内部仍使用 `micro_usd` 字段和默认 5 美元月预算，这是早期 OpenAI 方案遗留的保护性单位，不等同于真实人民币账单。后续应把设置页和预算模块改为人民币与百炼官方计价。
+
+## 12. 重要容量限制
+
+这是当前最重要的技术债：
+
+- Cloudflare Free 单个 D1 数据库容量约 500 MB。
+- 第一篇文章的 D1 总体积约 36.4 MB，其中保存对象约 35.8 MB，主要是 WAV 音频。
+- 按当前格式只能保存大约 12–13 篇同等规模文章，不能支撑长期每天一篇。
+
+后续最高优先级应选择一种方案：
+
+1. 启用 R2，把原 PDF 和音频迁出 D1；需要完成 Cloudflare R2 订阅/付款方式设置。
+2. 把 TTS 音频转换/请求为压缩格式，显著减少 WAV 体积。
+3. 改为按需生成或只缓存实际播放过的句子。
+4. 使用 iOS Web Speech 作为免费、无存储的可选模式，但音质和音色一致性会下降。
+5. 定期清理旧文章及音频。
+
+在解决容量问题前，不建议连续导入十几篇而不删除。
+
+## 13. API 概览
+
+认证：
+
+- `GET /api/session`
+- `POST /api/session`
+- `DELETE /api/session`
+
+文章与导入：
+
+- `POST /api/imports`
+- `PUT /api/imports/:id/source`
+- `POST /api/imports/:id/pages`
+- `POST /api/imports/:id/submit`
+- `GET /api/articles`
+- `GET /api/articles/:id`
+- `GET /api/articles/:id/source`
+- `GET /api/articles/:articleId/pages/:pageId`
+- `DELETE /api/articles/:id`
+- 兼容接口：`PUT /api/articles/:id/review`
+- 兼容接口：`POST /api/articles/:id/confirm`
+- `POST /api/articles/:id/retry`
+
+音频、查词与生词：
+
+- `GET /api/audio/:sentenceId`
+- `POST /api/lookup`
+- `GET /api/lookup/audio/:key`
+- `GET /api/vocabulary`
+- `POST /api/vocabulary`
+- `PATCH /api/vocabulary/:id`
+- `DELETE /api/vocabulary/:id`
+
+学习记录与设置：
+
+- `GET /api/dashboard`
+- `PUT /api/progress/:articleId`
+- `POST /api/checkins/:articleId`
+- `GET /api/settings`
+- `PATCH /api/settings`
+- `GET /api/usage`
+
+## 14. 本地开发
+
+```powershell
+cd C:\Users\zhangjinglong.TONGHAO\Documents\English-Reading
+npm install
+Copy-Item .dev.vars.example .dev.vars
+npm run db:local
+npm run dev
+```
+
+`.dev.vars` 至少需要：
+
+```dotenv
+BAILIAN_API_KEY=真实密钥
+ENVIRONMENT=development
+DEV_AUTH_EMAIL=reader@example.com
+ALLOWED_EMAIL=reader@example.com
+```
+
+本地开发模式会通过 `DEV_AUTH_EMAIL` 绕过登录。Vite 的 `/api` 代理指向本地 Worker。
+
+## 15. 构建、测试和部署
+
+每次修改后执行：
+
+```powershell
+npm run typecheck
+npm test
+npm run build
+```
+
+当前 Vitest 有 5 项测试，覆盖预算日期逻辑和连续打卡逻辑。尚缺 API、Queue、Playwright 和真实 WebKit 自动化测试。
+
+数据库迁移：
+
+```powershell
+npm run db:local
+npm run db:remote
+```
+
+部署：
+
+```powershell
+npx wrangler deploy
+```
+
+设置或轮换 Secret：
+
+```powershell
+npx wrangler secret put BAILIAN_API_KEY
+npx wrangler secret put APP_PASSWORD
+```
+
+## 16. 常用线上排障命令
+
+查看文章：
+
+```powershell
+npx wrangler d1 execute DB --remote --command "SELECT id,title,status,error_message,created_at,updated_at FROM articles ORDER BY created_at DESC LIMIT 10;"
+```
+
+查看任务：
+
+```powershell
+npx wrangler d1 execute DB --remote --command "SELECT article_id,step,item_id,status,attempts,error_message FROM jobs ORDER BY created_at DESC LIMIT 100;"
+```
+
+查看翻译和音频完成度：
+
+```powershell
+npx wrangler d1 execute DB --remote --command "SELECT article_id,COUNT(*) paragraphs,SUM(translation_zh IS NOT NULL) translated FROM paragraphs GROUP BY article_id; SELECT article_id,COUNT(*) sentences,SUM(audio_status='ready') audio_ready FROM sentences GROUP BY article_id;"
+```
+
+查看 Queue：
+
+```powershell
+npx wrangler queues info foreign-press-processing
+npx wrangler queues list
+```
+
+查看部署：
+
+```powershell
+npx wrangler deployments status
+```
+
+典型故障判断：
+
+- `queued + attempts=0`：Queue 没有 consumer 或消息没有成功投递。
+- `翻译结果缺少段落`：旧版整篇翻译问题；新版应分批并自动补译。
+- TTS `429 Throttling.RateQuota`：检查 consumer 的 `max_concurrency=1`，让 Queue 自动重试。
+- 页面一直显示旧 UI：iOS PWA Service Worker 缓存；彻底关闭 PWA/Safari 再打开，必要时删除主屏幕图标后重新添加。
+- `workers.dev` 在公司电脑 TLS 失败：本地 DNS/代理可能错误解析；手机端此前可以访问。公网正确地址仍由 Cloudflare 部署输出为准。
+
+## 17. 下一阶段优先事项
+
+按优先级排序：
+
+1. 解决 WAV/D1 容量问题，这是每天使用前必须尽快处理的瓶颈。
+2. 用真实 iPhone 再验证一次新 Cookie 一年保持登录。
+3. 增加登录、一步导入、Queue 恢复和阅读音频的集成测试。
+4. 将预算 UI 从美元估算改为人民币百炼实际计价。
+5. 增加管理页显示 D1 存储占用和预计还能保存几篇。
+6. 清理旧的人工 review/confirm 兼容代码。
+7. 如果未来确有多用户需求，再考虑 Cloudflare Access 或正式 OAuth；目前不要做微信/QQ 登录。
+
+## 18. 新对话交接提示词
+
+在新的 Codex 对话里可以直接发送：
+
+```text
+请先完整阅读 C:\Users\zhangjinglong.TONGHAO\Documents\English-Reading\PROJECT_HANDOFF.md，
+再检查当前 git status 和线上 Cloudflare 状态。继续维护 The Daily Margin 项目。
+不要在代码或回复中泄露百炼 API Key；保留现有用户数据；修改后运行 typecheck、test、build，
+涉及线上功能时再部署。当前最高优先级是解决 TTS WAV 导致的 D1 容量瓶颈。
+```

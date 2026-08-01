@@ -1,0 +1,723 @@
+import { Hono } from "hono";
+import { z } from "zod";
+import type { ArticleDetail, ArticleSummary, Paragraph, Settings } from "../shared/types";
+import type { AppBindings } from "./auth";
+import { authenticate } from "./auth";
+import { currentSpend, estimateArticleMicroUsd, reserveBudget, shanghaiDate } from "./budget";
+import { createSpeech, structuredResponse } from "./ai";
+import { computeStreak } from "./stats";
+import { deleteObjects, getObject, putObject } from "./objectStore";
+
+export const api = new Hono<AppBindings>();
+api.use("*", authenticate);
+
+const articleSelect = `
+  SELECT a.id,a.title,a.source,a.published_at AS publishedAt,a.status,a.page_count AS pageCount,
+    COALESCE(r.progress,0) AS progress,a.completed_at AS completedAt,a.created_at AS createdAt,
+    a.error_message AS errorMessage
+  FROM articles a
+  LEFT JOIN reading_progress r ON r.article_id=a.id AND r.owner_email=a.owner_email
+`;
+
+function jsonError(c: any, error: unknown, status = 400) {
+  return c.json({ error: error instanceof Error ? error.message : String(error) }, status);
+}
+
+async function ownedArticle(env: AppBindings["Bindings"], email: string, id: string) {
+  return env.DB.prepare("SELECT * FROM articles WHERE id=? AND owner_email=?")
+    .bind(id, email)
+    .first<Record<string, any>>();
+}
+
+async function getArticleDetail(
+  env: AppBindings["Bindings"],
+  email: string,
+  id: string
+): Promise<ArticleDetail | null> {
+  const article = await env.DB.prepare(
+    `${articleSelect} WHERE a.id=? AND a.owner_email=?`
+  )
+    .bind(id, email)
+    .first<ArticleSummary>();
+  if (!article) return null;
+  const metadata = await env.DB.prepare(
+    "SELECT original_filename AS originalFilename FROM articles WHERE id=?"
+  )
+    .bind(id)
+    .first<{ originalFilename: string | null }>();
+  const paragraphs = await env.DB.prepare(
+    "SELECT id,position,source_text AS sourceText,translation_zh AS translationZh FROM paragraphs WHERE article_id=? ORDER BY position"
+  )
+    .bind(id)
+    .all<Omit<Paragraph, "sentences">>();
+  const sentences = await env.DB.prepare(
+    `SELECT id,paragraph_id AS paragraphId,position,source_text AS sourceText,
+      CASE WHEN audio_status='ready' THEN 1 ELSE 0 END AS audioReady,duration_ms AS durationMs
+     FROM sentences WHERE article_id=? ORDER BY rowid`
+  )
+    .bind(id)
+    .all<any>();
+  return {
+    ...article,
+    originalFilename: metadata?.originalFilename || null,
+    paragraphs: paragraphs.results.map((paragraph) => ({
+      ...paragraph,
+      sentences: sentences.results
+        .filter((sentence) => sentence.paragraphId === paragraph.id)
+        .map((sentence) => ({ ...sentence, audioReady: Boolean(sentence.audioReady) }))
+    }))
+  };
+}
+
+api.get("/dashboard", async (c) => {
+  const email = c.get("userEmail");
+  const today = shanghaiDate();
+  const recent = await c.env.DB.prepare(
+    `${articleSelect} WHERE a.owner_email=? ORDER BY a.created_at DESC LIMIT 8`
+  )
+    .bind(email)
+    .all<ArticleSummary>();
+  const checkins = await c.env.DB.prepare(
+    "SELECT checkin_date AS date FROM checkins WHERE owner_email=? ORDER BY checkin_date DESC LIMIT 400"
+  )
+    .bind(email)
+    .all<{ date: string }>();
+  const dates = new Set(checkins.results.map((row) => row.date));
+  const streak = computeStreak(dates, today);
+  const vocab = await c.env.DB.prepare(
+    "SELECT COUNT(*) AS count FROM vocabulary WHERE owner_email=? AND mastered=0"
+  )
+    .bind(email)
+    .first<{ count: number }>();
+  const activeArticle =
+    recent.results.find((article) => article.status === "ready" && !article.completedAt) || null;
+  return c.json({
+    today,
+    streak,
+    checkedInToday: dates.has(today),
+    monthCheckins: [...dates],
+    recentArticles: recent.results,
+    activeArticle,
+    vocabularyCount: Number(vocab?.count || 0)
+  });
+});
+
+api.get("/articles", async (c) => {
+  const email = c.get("userEmail");
+  const search = `%${c.req.query("q") || ""}%`;
+  const status = c.req.query("status") || "";
+  const result = await c.env.DB.prepare(
+    `${articleSelect}
+     WHERE a.owner_email=? AND (a.title LIKE ? OR COALESCE(a.source,'') LIKE ?)
+       AND (?='' OR a.status=?)
+     ORDER BY a.created_at DESC`
+  )
+    .bind(email, search, search, status, status)
+    .all<ArticleSummary>();
+  return c.json(result.results);
+});
+
+api.get("/articles/:id", async (c) => {
+  const article = await getArticleDetail(c.env, c.get("userEmail"), c.req.param("id"));
+  return article ? c.json(article) : c.json({ error: "文章不存在" }, 404);
+});
+
+const importSchema = z.object({
+  title: z.string().trim().max(200).default("未命名外刊"),
+  source: z.string().trim().max(200).optional(),
+  publishedAt: z.string().max(20).optional(),
+  originalFilename: z.string().max(255),
+  size: z.number().int().positive().max(25 * 1024 * 1024)
+});
+
+api.post("/imports", async (c) => {
+  try {
+    const input = importSchema.parse(await c.req.json());
+    const id = crypto.randomUUID();
+    await c.env.DB.prepare(
+      `INSERT INTO articles(id,owner_email,title,source,published_at,original_filename)
+       VALUES (?,?,?,?,?,?)`
+    )
+      .bind(
+        id,
+        c.get("userEmail"),
+        input.title || "未命名外刊",
+        input.source || null,
+        input.publishedAt || null,
+        input.originalFilename
+      )
+      .run();
+    return c.json({ id }, 201);
+  } catch (error) {
+    return jsonError(c, error);
+  }
+});
+
+api.put("/imports/:id/source", async (c) => {
+  const email = c.get("userEmail");
+  const article = await ownedArticle(c.env, email, c.req.param("id"));
+  if (!article) return c.json({ error: "文章不存在" }, 404);
+  const length = Number(c.req.header("content-length") || 0);
+  if (length > 25 * 1024 * 1024) return c.json({ error: "文件不能超过 25 MiB" }, 413);
+  const key = `source/${email}/${article.id}/${encodeURIComponent(article.original_filename)}`;
+  const bytes = await c.req.arrayBuffer();
+  if (bytes.byteLength > 25 * 1024 * 1024) return c.json({ error: "文件不能超过 25 MiB" }, 413);
+  await putObject(
+    c.env,
+    key,
+    bytes,
+    c.req.header("content-type") || "application/octet-stream"
+  );
+  await c.env.DB.prepare("UPDATE articles SET original_r2_key=?,updated_at=CURRENT_TIMESTAMP WHERE id=?")
+    .bind(key, article.id)
+    .run();
+  return c.json({ ok: true });
+});
+
+api.post("/imports/:id/pages", async (c) => {
+  const email = c.get("userEmail");
+  const article = await ownedArticle(c.env, email, c.req.param("id"));
+  if (!article) return c.json({ error: "文章不存在" }, 404);
+  try {
+    const form = await c.req.formData();
+    const position = Number(form.get("position"));
+    const rotation = Number(form.get("rotation") || 0);
+    const extractedText = String(form.get("extractedText") || "").trim();
+    const file = form.get("file");
+    if (!Number.isInteger(position) || position < 0 || position > 29) {
+      throw new Error("页码无效");
+    }
+    const count = await c.env.DB.prepare("SELECT COUNT(*) AS count FROM pages WHERE article_id=?")
+      .bind(article.id)
+      .first<{ count: number }>();
+    if (Number(count?.count || 0) >= 30) throw new Error("一篇文章最多 30 页");
+    const id = crypto.randomUUID();
+    let r2Key: string | null = null;
+    let mimeType = "text/plain";
+    if (file instanceof File && file.size) {
+      if (file.size > 10 * 1024 * 1024) throw new Error("单张图片不能超过 10 MiB");
+      mimeType = file.type || "image/jpeg";
+      r2Key = `pages/${email}/${article.id}/${id}`;
+      await putObject(c.env, r2Key, await file.arrayBuffer(), mimeType);
+    }
+    if (!extractedText && !r2Key) throw new Error("页面必须包含文字或图片");
+    await c.env.DB.prepare(
+      "INSERT INTO pages(id,article_id,position,mime_type,extracted_text,r2_key,rotation) VALUES (?,?,?,?,?,?,?)"
+    )
+      .bind(id, article.id, position, mimeType, extractedText || null, r2Key, rotation)
+      .run();
+    return c.json({ id }, 201);
+  } catch (error) {
+    return jsonError(c, error);
+  }
+});
+
+api.post("/imports/:id/submit", async (c) => {
+  const email = c.get("userEmail");
+  const article = await ownedArticle(c.env, email, c.req.param("id"));
+  if (!article) return c.json({ error: "文章不存在" }, 404);
+  const pages = await c.env.DB.prepare("SELECT COUNT(*) AS count FROM pages WHERE article_id=?")
+    .bind(article.id)
+    .first<{ count: number }>();
+  const count = Number(pages?.count || 0);
+  if (count < 1 || count > 30) return c.json({ error: "请上传 1–30 页内容" }, 400);
+  await c.env.DB.batch([
+    c.env.DB.prepare(
+      "UPDATE articles SET page_count=?,status='extracting',error_message=NULL,updated_at=CURRENT_TIMESTAMP WHERE id=?"
+    ).bind(count, article.id),
+    c.env.DB.prepare(
+      "INSERT OR IGNORE INTO jobs(id,article_id,step,item_id,status) VALUES (?,?, 'extract','', 'queued')"
+    ).bind(`${article.id}:extract:`, article.id)
+  ]);
+  await c.env.PROCESSING_QUEUE.send({ step: "extract", articleId: article.id, ownerEmail: email });
+  return c.json({ status: "extracting" });
+});
+
+api.put("/articles/:id/review", async (c) => {
+  const email = c.get("userEmail");
+  const article = await ownedArticle(c.env, email, c.req.param("id"));
+  if (!article) return c.json({ error: "文章不存在" }, 404);
+  try {
+    const body = z
+      .object({
+        title: z.string().trim().min(1).max(200),
+        source: z.string().trim().max(200).nullable().optional(),
+        publishedAt: z.string().max(20).nullable().optional(),
+        paragraphs: z.array(z.string().trim().min(1).max(20_000)).min(1).max(200)
+      })
+      .parse(await c.req.json());
+    const statements: D1PreparedStatement[] = [
+      c.env.DB.prepare("DELETE FROM paragraphs WHERE article_id=?").bind(article.id)
+    ];
+    body.paragraphs.forEach((text, position) => {
+      statements.push(
+        c.env.DB.prepare(
+          "INSERT INTO paragraphs(id,article_id,position,source_text) VALUES (?,?,?,?)"
+        ).bind(crypto.randomUUID(), article.id, position, text)
+      );
+    });
+    statements.push(
+      c.env.DB.prepare(
+        "UPDATE articles SET title=?,source=?,published_at=?,status='needs_review',updated_at=CURRENT_TIMESTAMP WHERE id=?"
+      ).bind(body.title, body.source || null, body.publishedAt || null, article.id)
+    );
+    await c.env.DB.batch(statements);
+    return c.json({ ok: true });
+  } catch (error) {
+    return jsonError(c, error);
+  }
+});
+
+api.post("/articles/:id/confirm", async (c) => {
+  const email = c.get("userEmail");
+  const article = await ownedArticle(c.env, email, c.req.param("id"));
+  if (!article) return c.json({ error: "文章不存在" }, 404);
+  if (article.status !== "needs_review" && article.status !== "failed") {
+    return c.json({ error: "文章当前不能确认生成" }, 409);
+  }
+  const totals = await c.env.DB.prepare(
+    "SELECT COALESCE(SUM(LENGTH(source_text)),0) AS chars FROM paragraphs WHERE article_id=?"
+  )
+    .bind(article.id)
+    .first<{ chars: number }>();
+  const estimate = estimateArticleMicroUsd(Number(totals?.chars || 0), Number(article.page_count));
+  try {
+    await reserveBudget(c.env, email, article.id, estimate);
+    await c.env.DB.batch([
+      c.env.DB.prepare(
+        "UPDATE articles SET status='queued',error_message=NULL,updated_at=CURRENT_TIMESTAMP WHERE id=?"
+      ).bind(article.id),
+      c.env.DB.prepare(
+        "INSERT OR IGNORE INTO jobs(id,article_id,step,item_id,status) VALUES (?,?, 'translate','', 'queued')"
+      ).bind(`${article.id}:translate:`, article.id)
+    ]);
+    await c.env.PROCESSING_QUEUE.send({
+      step: "translate",
+      articleId: article.id,
+      ownerEmail: email
+    });
+    return c.json({ status: "queued", estimatedMicroUsd: estimate });
+  } catch (error) {
+    return jsonError(c, error);
+  }
+});
+
+api.post("/articles/:id/retry", async (c) => {
+  const email = c.get("userEmail");
+  const article = await ownedArticle(c.env, email, c.req.param("id"));
+  if (!article) return c.json({ error: "文章不存在" }, 404);
+  if (article.status !== "failed") return c.json({ error: "只有失败任务可以重试" }, 409);
+  const failed = await c.env.DB.prepare(
+    "SELECT step,item_id AS itemId FROM jobs WHERE article_id=? AND status='failed'"
+  )
+    .bind(article.id)
+    .all<{ step: "extract" | "translate" | "voice"; itemId: string }>();
+  for (const job of failed.results) {
+    await c.env.DB.prepare(
+      "UPDATE jobs SET status='queued',error_message=NULL WHERE article_id=? AND step=? AND item_id=?"
+    )
+      .bind(article.id, job.step, job.itemId)
+      .run();
+    await c.env.PROCESSING_QUEUE.send({
+      step: job.step,
+      articleId: article.id,
+      ownerEmail: email,
+      sentenceId: job.itemId || undefined
+    });
+  }
+  return c.json({ queued: failed.results.length });
+});
+
+api.delete("/articles/:id", async (c) => {
+  const email = c.get("userEmail");
+  const article = await ownedArticle(c.env, email, c.req.param("id"));
+  if (!article) return c.json({ error: "文章不存在" }, 404);
+  const objects = await c.env.DB.prepare(
+    `SELECT original_r2_key AS key FROM articles WHERE id=?
+     UNION ALL SELECT r2_key AS key FROM pages WHERE article_id=?
+     UNION ALL SELECT audio_r2_key AS key FROM sentences WHERE article_id=?`
+  )
+    .bind(article.id, article.id, article.id)
+    .all<{ key: string | null }>();
+  const keys = [...new Set(objects.results.map((row) => row.key).filter(Boolean) as string[])];
+  await deleteObjects(c.env, keys);
+  await c.env.DB.prepare("DELETE FROM articles WHERE id=? AND owner_email=?")
+    .bind(article.id, email)
+    .run();
+  return c.body(null, 204);
+});
+
+api.get("/articles/:id/source", async (c) => {
+  const article = await ownedArticle(c.env, c.get("userEmail"), c.req.param("id"));
+  if (!article?.original_r2_key) return c.json({ error: "原文件不存在" }, 404);
+  const object = await getObject(c.env, article.original_r2_key);
+  if (!object) return c.json({ error: "原文件不存在" }, 404);
+  const contentType = object.contentType || "application/octet-stream";
+  if (contentType.startsWith("image/")) {
+    const pages = await c.env.DB.prepare(
+      "SELECT id,position FROM pages WHERE article_id=? AND r2_key IS NOT NULL ORDER BY position"
+    )
+      .bind(article.id)
+      .all<{ id: string; position: number }>();
+    const escapeHtml = (value: string) =>
+      value.replace(/[&<>"']/g, (character) => {
+        const entities: Record<string, string> = {
+          "&": "&amp;",
+          "<": "&lt;",
+          ">": "&gt;",
+          '"': "&quot;",
+          "'": "&#039;"
+        };
+        return entities[character];
+      });
+    const images = pages.results
+      .map(
+        (page) =>
+          `<figure><img src="/api/articles/${article.id}/pages/${page.id}" alt="第 ${page.position + 1} 页"><figcaption>第 ${page.position + 1} 页</figcaption></figure>`
+      )
+      .join("");
+    return c.html(`<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${escapeHtml(article.title)} · 原图</title><style>body{margin:0;padding:18px;background:#28231f;color:#eee6da;font-family:system-ui}header{max-width:900px;margin:0 auto 18px}h1{font-family:Georgia,serif;font-size:24px;font-weight:500}figure{max-width:900px;margin:0 auto 22px}img{display:block;width:100%;height:auto;background:#fff}figcaption{text-align:center;padding:7px;color:#bdb1a4;font-size:12px}</style></head><body><header><h1>${escapeHtml(article.title)}</h1></header>${images}</body></html>`);
+  }
+  return new Response(object.body, {
+    headers: {
+      "Content-Type": contentType,
+      "Content-Disposition": `inline; filename*=UTF-8''${encodeURIComponent(article.original_filename)}`
+    }
+  });
+});
+
+api.get("/articles/:articleId/pages/:pageId", async (c) => {
+  const page = await c.env.DB.prepare(
+    `SELECT p.r2_key AS key,p.mime_type AS mimeType FROM pages p
+     JOIN articles a ON a.id=p.article_id
+     WHERE p.id=? AND p.article_id=? AND a.owner_email=?`
+  )
+    .bind(c.req.param("pageId"), c.req.param("articleId"), c.get("userEmail"))
+    .first<{ key: string | null; mimeType: string }>();
+  if (!page?.key) return c.json({ error: "页面不存在" }, 404);
+  const object = await getObject(c.env, page.key);
+  return object
+    ? new Response(object.body, {
+        headers: { "Content-Type": object.contentType || page.mimeType }
+      })
+    : c.json({ error: "页面不存在" }, 404);
+});
+
+api.get("/audio/:sentenceId", async (c) => {
+  const row = await c.env.DB.prepare(
+    `SELECT s.audio_r2_key AS key FROM sentences s JOIN articles a ON a.id=s.article_id
+     WHERE s.id=? AND a.owner_email=?`
+  )
+    .bind(c.req.param("sentenceId"), c.get("userEmail"))
+    .first<{ key: string | null }>();
+  if (!row?.key) return c.json({ error: "音频尚未生成" }, 404);
+  const object = await getObject(c.env, row.key);
+  return object
+    ? new Response(object.body, {
+      headers: {
+        "Content-Type": object.contentType || "audio/wav",
+        "Cache-Control": "private, max-age=86400"
+      }
+      })
+    : c.json({ error: "音频不存在" }, 404);
+});
+
+const lookupSchema = {
+  type: "object",
+  additionalProperties: false,
+  properties: {
+    lemma: { type: "string" },
+    ipa: { type: "string" },
+    meaningZh: { type: "string" }
+  },
+  required: ["lemma", "ipa", "meaningZh"]
+};
+
+api.post("/lookup", async (c) => {
+  const email = c.get("userEmail");
+  try {
+    const input = z
+      .object({
+        surface: z.string().trim().min(1).max(80),
+        sentence: z.string().trim().min(1).max(2000)
+      })
+      .parse(await c.req.json());
+    const normalized = input.surface.toLowerCase().replace(/[^a-z'-]/g, "");
+    const cacheKey = `${normalized}:${input.sentence.toLowerCase()}`;
+    const cache = await c.env.DB.prepare(
+      `SELECT surface,lemma,ipa,meaning_zh AS meaningZh,sentence,
+        CASE WHEN audio_r2_key IS NOT NULL THEN 1 ELSE 0 END AS hasAudio
+       FROM lookup_cache WHERE owner_email=? AND cache_key=?`
+    )
+      .bind(email, cacheKey)
+      .first<any>();
+    if (cache) {
+      return c.json({ ...cache, audioUrl: `/api/lookup/audio/${encodeURIComponent(cacheKey)}` });
+    }
+    const settings = await c.env.DB.prepare(
+      "SELECT voice,monthly_budget_micro_usd AS budget FROM settings WHERE owner_email=?"
+    )
+      .bind(email)
+      .first<{ voice: "nova" | "fable"; budget: number }>();
+    if ((await currentSpend(c.env, email)) + 50_000 > Number(settings?.budget || 5_000_000)) {
+      throw new Error("本月 AI 预算不足，暂时不能查询新单词");
+    }
+    const result = await structuredResponse<{ lemma: string; ipa: string; meaningZh: string }>(
+      c.env,
+      {
+        prompt: `For the selected English word, return its dictionary lemma, IPA, and a concise Simplified Chinese meaning specifically in this sentence. No examples or commentary.\nWORD: ${input.surface}\nSENTENCE: ${input.sentence}`,
+        schemaName: "word_lookup",
+        schema: lookupSchema
+      }
+    );
+    const audio = await createSpeech(c.env, result.data.lemma, settings?.voice || "nova");
+    const key = `lookup/${email}/${crypto.randomUUID()}.${audio.extension}`;
+    await putObject(c.env, key, audio.bytes, audio.contentType);
+    const id = crypto.randomUUID();
+    await c.env.DB.batch([
+      c.env.DB.prepare(
+        `INSERT INTO lookup_cache(id,owner_email,cache_key,surface,lemma,ipa,meaning_zh,sentence,audio_r2_key)
+         VALUES (?,?,?,?,?,?,?,?,?)`
+      ).bind(
+        id,
+        email,
+        cacheKey,
+        input.surface,
+        result.data.lemma,
+        result.data.ipa,
+        result.data.meaningZh,
+        input.sentence,
+        key
+      ),
+      c.env.DB.prepare(
+        `INSERT OR IGNORE INTO usage_ledger(id,owner_email,kind,amount_micro_usd,input_units,output_units,idempotency_key)
+         VALUES (?,?,'lookup',?,?,?,?)`
+      ).bind(
+        crypto.randomUUID(),
+        email,
+        result.inputTokens + result.outputTokens * 6 + audio.characters * 12,
+        result.inputTokens,
+        result.outputTokens,
+        `lookup:${id}`
+      )
+    ]);
+    return c.json({
+      surface: input.surface,
+      ...result.data,
+      sentence: input.sentence,
+      audioUrl: `/api/lookup/audio/${encodeURIComponent(cacheKey)}`
+    });
+  } catch (error) {
+    return jsonError(c, error);
+  }
+});
+
+api.get("/lookup/audio/:key", async (c) => {
+  const row = await c.env.DB.prepare(
+    "SELECT audio_r2_key AS key FROM lookup_cache WHERE owner_email=? AND cache_key=?"
+  )
+    .bind(c.get("userEmail"), decodeURIComponent(c.req.param("key")))
+    .first<{ key: string }>();
+  if (!row?.key) return c.json({ error: "发音不存在" }, 404);
+  const object = await getObject(c.env, row.key);
+  return object
+    ? new Response(object.body, {
+        headers: { "Content-Type": object.contentType || "audio/wav" }
+      })
+    : c.json({ error: "发音不存在" }, 404);
+});
+
+api.get("/vocabulary", async (c) => {
+  const search = `%${c.req.query("q") || ""}%`;
+  const articleId = c.req.query("articleId") || "";
+  const mastered = c.req.query("mastered");
+  const result = await c.env.DB.prepare(
+    `SELECT v.id,v.article_id AS articleId,a.title AS articleTitle,v.surface,v.lemma,v.ipa,
+      v.meaning_zh AS meaningZh,v.sentence_snapshot AS sentence,v.mastered,v.created_at AS createdAt
+     FROM vocabulary v JOIN articles a ON a.id=v.article_id
+     WHERE v.owner_email=? AND (v.surface LIKE ? OR v.lemma LIKE ? OR v.meaning_zh LIKE ?)
+       AND (?='' OR v.article_id=?)
+       AND (? IS NULL OR v.mastered=CAST(? AS INTEGER))
+     ORDER BY v.mastered,v.created_at DESC`
+  )
+    .bind(
+      c.get("userEmail"),
+      search,
+      search,
+      search,
+      articleId,
+      articleId,
+      mastered ?? null,
+      mastered ?? null
+    )
+    .all<any>();
+  return c.json(result.results.map((item) => ({ ...item, mastered: Boolean(item.mastered) })));
+});
+
+api.post("/vocabulary", async (c) => {
+  try {
+    const input = z
+      .object({
+        articleId: z.string().uuid(),
+        sentenceId: z.string().uuid().nullable().optional(),
+        surface: z.string().min(1).max(80),
+        lemma: z.string().min(1).max(80),
+        ipa: z.string().max(100),
+        meaningZh: z.string().min(1).max(500),
+        sentence: z.string().min(1).max(2000)
+      })
+      .parse(await c.req.json());
+    const article = await ownedArticle(c.env, c.get("userEmail"), input.articleId);
+    if (!article) return c.json({ error: "文章不存在" }, 404);
+    const id = crypto.randomUUID();
+    await c.env.DB.prepare(
+      `INSERT INTO vocabulary(id,owner_email,article_id,sentence_id,surface,lemma,ipa,meaning_zh,sentence_snapshot)
+       VALUES (?,?,?,?,?,?,?,?,?)
+       ON CONFLICT(owner_email,article_id,lemma,sentence_snapshot)
+       DO UPDATE SET surface=excluded.surface,ipa=excluded.ipa,meaning_zh=excluded.meaning_zh`
+    )
+      .bind(
+        id,
+        c.get("userEmail"),
+        input.articleId,
+        input.sentenceId || null,
+        input.surface,
+        input.lemma,
+        input.ipa,
+        input.meaningZh,
+        input.sentence
+      )
+      .run();
+    return c.json({ id }, 201);
+  } catch (error) {
+    return jsonError(c, error);
+  }
+});
+
+api.patch("/vocabulary/:id", async (c) => {
+  const input = z.object({ mastered: z.boolean() }).parse(await c.req.json());
+  const result = await c.env.DB.prepare(
+    "UPDATE vocabulary SET mastered=? WHERE id=? AND owner_email=?"
+  )
+    .bind(input.mastered ? 1 : 0, c.req.param("id"), c.get("userEmail"))
+    .run();
+  return Number(result.meta.changes || 0)
+    ? c.json({ ok: true })
+    : c.json({ error: "生词不存在" }, 404);
+});
+
+api.delete("/vocabulary/:id", async (c) => {
+  await c.env.DB.prepare("DELETE FROM vocabulary WHERE id=? AND owner_email=?")
+    .bind(c.req.param("id"), c.get("userEmail"))
+    .run();
+  return c.body(null, 204);
+});
+
+api.put("/progress/:articleId", async (c) => {
+  try {
+    const input = z
+      .object({
+        sentenceId: z.string().uuid().nullable().optional(),
+        progress: z.number().min(0).max(1),
+        secondsDelta: z.number().int().min(0).max(300)
+      })
+      .parse(await c.req.json());
+    const article = await ownedArticle(c.env, c.get("userEmail"), c.req.param("articleId"));
+    if (!article) return c.json({ error: "文章不存在" }, 404);
+    await c.env.DB.prepare(
+      `INSERT INTO reading_progress(owner_email,article_id,sentence_id,progress,seconds_spent)
+       VALUES (?,?,?,?,?)
+       ON CONFLICT(owner_email,article_id) DO UPDATE SET
+         sentence_id=excluded.sentence_id,progress=MAX(reading_progress.progress,excluded.progress),
+         seconds_spent=reading_progress.seconds_spent+excluded.seconds_spent,updated_at=CURRENT_TIMESTAMP`
+    )
+      .bind(
+        c.get("userEmail"),
+        article.id,
+        input.sentenceId || null,
+        input.progress,
+        input.secondsDelta
+      )
+      .run();
+    return c.json({ ok: true });
+  } catch (error) {
+    return jsonError(c, error);
+  }
+});
+
+api.post("/checkins/:articleId", async (c) => {
+  const email = c.get("userEmail");
+  const article = await ownedArticle(c.env, email, c.req.param("articleId"));
+  if (!article) return c.json({ error: "文章不存在" }, 404);
+  const date = shanghaiDate();
+  await c.env.DB.batch([
+    c.env.DB.prepare(
+      "INSERT OR IGNORE INTO checkins(id,owner_email,article_id,checkin_date) VALUES (?,?,?,?)"
+    ).bind(crypto.randomUUID(), email, article.id, date),
+    c.env.DB.prepare(
+      "UPDATE articles SET completed_at=COALESCE(completed_at,CURRENT_TIMESTAMP),updated_at=CURRENT_TIMESTAMP WHERE id=?"
+    ).bind(article.id),
+    c.env.DB.prepare(
+      `INSERT INTO reading_progress(owner_email,article_id,progress) VALUES (?,?,1)
+       ON CONFLICT(owner_email,article_id) DO UPDATE SET progress=1,updated_at=CURRENT_TIMESTAMP`
+    ).bind(email, article.id)
+  ]);
+  return c.json({ date });
+});
+
+api.get("/settings", async (c) => {
+  const row = await c.env.DB.prepare(
+    `SELECT accent,voice,playback_rate AS playbackRate,sentence_gap_ms AS sentenceGapMs,
+      translation_visible AS translationVisible,monthly_budget_micro_usd AS monthlyBudgetMicroUsd
+     FROM settings WHERE owner_email=?`
+  )
+    .bind(c.get("userEmail"))
+    .first<any>();
+  return c.json({ ...row, translationVisible: Boolean(row?.translationVisible) } satisfies Settings);
+});
+
+api.patch("/settings", async (c) => {
+  try {
+    const input = z
+      .object({
+        accent: z.enum(["en-US", "en-GB"]),
+        playbackRate: z.union([z.literal(0.75), z.literal(1), z.literal(1.25), z.literal(1.5)]),
+        sentenceGapMs: z.union([z.literal(0), z.literal(1000), z.literal(2000)]),
+        translationVisible: z.boolean(),
+        monthlyBudgetMicroUsd: z.number().int().min(500_000).max(100_000_000)
+      })
+      .parse(await c.req.json());
+    const voice = input.accent === "en-GB" ? "fable" : "nova";
+    await c.env.DB.prepare(
+      `UPDATE settings SET accent=?,voice=?,playback_rate=?,sentence_gap_ms=?,
+       translation_visible=?,monthly_budget_micro_usd=?,updated_at=CURRENT_TIMESTAMP
+       WHERE owner_email=?`
+    )
+      .bind(
+        input.accent,
+        voice,
+        input.playbackRate,
+        input.sentenceGapMs,
+        input.translationVisible ? 1 : 0,
+        input.monthlyBudgetMicroUsd,
+        c.get("userEmail")
+      )
+      .run();
+    return c.json({ ...input, voice });
+  } catch (error) {
+    return jsonError(c, error);
+  }
+});
+
+api.get("/usage", async (c) => {
+  const email = c.get("userEmail");
+  const settings = await c.env.DB.prepare(
+    "SELECT monthly_budget_micro_usd AS budget FROM settings WHERE owner_email=?"
+  )
+    .bind(email)
+    .first<{ budget: number }>();
+  return c.json({
+    spentMicroUsd: await currentSpend(c.env, email),
+    budgetMicroUsd: Number(settings?.budget || 5_000_000)
+  });
+});

@@ -1,0 +1,21 @@
+import type { QueueMessage } from "../shared/types";
+
+export interface Env {
+  DB: D1Database;
+  PROCESSING_QUEUE: Queue<QueueMessage>;
+  ASSETS: Fetcher;
+  BAILIAN_API_KEY: string;
+  BAILIAN_COMPATIBLE_BASE_URL: string;
+  BAILIAN_TEXT_MODEL: string;
+  BAILIAN_OCR_MODEL: string;
+  BAILIAN_TTS_ENDPOINT: string;
+  BAILIAN_TTS_MODEL: string;
+  BAILIAN_TTS_VOICE_US?: string;
+  BAILIAN_TTS_VOICE_GB?: string;
+  ACCESS_TEAM_DOMAIN: string;
+  ACCESS_AUD: string;
+  ALLOWED_EMAIL: string;
+  APP_PASSWORD?: string;
+  ENVIRONMENT: string;
+  DEV_AUTH_EMAIL?: string;
+}

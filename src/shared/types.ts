@@ -1,0 +1,83 @@
+export const ARTICLE_STATUSES = [
+  "uploading",
+  "extracting",
+  "needs_review",
+  "queued",
+  "translating",
+  "voicing",
+  "ready",
+  "failed"
+] as const;
+
+export type ArticleStatus = (typeof ARTICLE_STATUSES)[number];
+export type QueueStep = "extract" | "translate" | "voice";
+
+export interface QueueMessage {
+  step: QueueStep;
+  articleId: string;
+  ownerEmail: string;
+  sentenceId?: string;
+}
+
+export interface ArticleSummary {
+  id: string;
+  title: string;
+  source: string | null;
+  publishedAt: string | null;
+  status: ArticleStatus;
+  pageCount: number;
+  progress: number;
+  completedAt: string | null;
+  createdAt: string;
+  errorMessage?: string | null;
+}
+
+export interface Sentence {
+  id: string;
+  paragraphId: string;
+  position: number;
+  sourceText: string;
+  audioReady: boolean;
+  durationMs: number | null;
+}
+
+export interface Paragraph {
+  id: string;
+  position: number;
+  sourceText: string;
+  translationZh: string | null;
+  sentences: Sentence[];
+}
+
+export interface ArticleDetail extends ArticleSummary {
+  originalFilename: string | null;
+  paragraphs: Paragraph[];
+}
+
+export interface Settings {
+  accent: "en-US" | "en-GB";
+  voice: "nova" | "fable";
+  playbackRate: 0.75 | 1 | 1.25 | 1.5;
+  sentenceGapMs: 0 | 1000 | 2000;
+  translationVisible: boolean;
+  monthlyBudgetMicroUsd: number;
+}
+
+export interface LookupResult {
+  surface: string;
+  lemma: string;
+  ipa: string;
+  meaningZh: string;
+  sentence: string;
+  audioUrl: string;
+}
+
+export interface DashboardData {
+  today: string;
+  streak: number;
+  checkedInToday: boolean;
+  monthCheckins: string[];
+  recentArticles: ArticleSummary[];
+  activeArticle: ArticleSummary | null;
+  vocabularyCount: number;
+}
