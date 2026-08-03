@@ -45,6 +45,8 @@
     "BAILIAN_TTS_MODEL": "qwen3-tts-flash",
     "BAILIAN_TTS_VOICE_US": "Aiden",
     "BAILIAN_TTS_VOICE_GB": "Neil",
+    "BAILIAN_COSY_TTS_ENDPOINT": "https://dashscope.aliyuncs.com/api/v1/services/audio/tts/SpeechSynthesizer",
+    "BAILIAN_COSY_TTS_MODEL": "cosyvoice-v3.5-plus",
     "ACCESS_TEAM_DOMAIN": "REPLACE_WITH_TEAM.cloudflareaccess.com",
     "ACCESS_AUD": "REPLACE_WITH_ACCESS_AUD",
     "ALLOWED_EMAIL": "ldd756156663@gmail.com"

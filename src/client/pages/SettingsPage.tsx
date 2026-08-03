@@ -58,7 +58,7 @@ export default function SettingsPage() {
                 onClick={() => setSettings({ ...settings, accent: "en-US", voice: "nova" })}
               >
                 <span>美式英语</span>
-                <small>Aiden · 美式男声</small>
+                <small>Obsidian · 低沉自然男声</small>
               </button>
               <button
                 className={settings.accent === "en-GB" ? "active" : ""}

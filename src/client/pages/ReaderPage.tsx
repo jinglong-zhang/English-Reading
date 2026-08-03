@@ -478,7 +478,11 @@ export default function ReaderPage() {
 
       <audio
         ref={audioRef}
-        src={article.audioTrackReady ? `/api/audio-track/${id}` : undefined}
+        src={
+          article.audioTrackReady
+            ? `/api/audio-track/${id}?v=${encodeURIComponent(article.audioRevision || "current")}`
+            : undefined
+        }
         preload="auto"
         onEnded={() => setPlaying(false)}
         onTimeUpdate={onTimeUpdate}

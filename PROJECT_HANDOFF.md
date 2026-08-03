@@ -17,11 +17,10 @@
 - 对文字不足的扫描页或封面渲染 JPEG，并使用百炼 Qwen OCR。
 - 自动识别标题、清理页眉页脚、恢复英文段落。
 - 自动翻译，不再经过人工校对或确认页。
-- 使用 Qwen TTS 生成逐句音频，并在阅读页逐句播放、高亮和滚动。
+- 美式英语使用 CosyVoice v3.5 Plus + 自定义原创音色 `Obsidian` 一次生成整篇 MP3，并在阅读页逐句播放、高亮和滚动。
 - 每句英文前有独立播放按钮，可随时跳回并重听任意一句；后台尚未完成连续音轨时按钮禁用。
 - 阅读页可从顶部隐藏底部全文朗读播放器，隐藏偏好保存在当前设备；每句独立播放按钮始终保留。
-- 全部单句 WAV 完成后，Worker 自动把它们无损拼接成一条文章级 WAV，并记录每句的开始、
-  结束毫秒。全文朗读始终使用同一个音频源，单句播放只 seek 到对应时间，不再逐句换文件。
+- 百炼流式返回词级时间戳，Worker 将它们映射为每句的开始、结束毫秒；遇到供应商分句差异时按片段插值并强制时间轴单调、无重叠。全文朗读始终使用同一个音频源，单句播放只 seek 到对应时间。
 - 连续音轨接口支持 HTTP Range，iPhone 可以按需读取和跳转，不必先下载整篇 WAV。
 - 句间停顿固定为 0 毫秒且不再提供设置入口。
 - 显示逐段中文翻译，支持隐藏翻译。
@@ -35,9 +34,13 @@
 
 <https://foreign-press-reading.daily-margin-reader.workers.dev>
 
-当前已有一篇真实文章处理完成：
+当前已有两篇真实文章处理完成：
 
-- 标题：`Why Some Healthy Habits Still Take So Much Effort`
+- 最新文章：`How the UK's extreme heat is shifting the conversation about air-con`
+- 文章 ID：`d8b63b9c-1e8d-476d-a623-913ebb05d2bc`
+- 3 页、18 个段落、27 个句子；Obsidian 全文 MP3 和 27/27 句时间戳均完成，状态为 `ready`。
+- 旧样例：`Why Some Healthy Habits Still Take So Much Effort`
+
 - 文章 ID：`01c21eb9-ef29-454e-8ce8-499077d48b38`
 - 17 页、26 个段落、75 个句子。
 - 26/26 段翻译完成，75/75 句音频完成，状态为 `ready`。
@@ -192,14 +195,16 @@ Cloudflare Secret：
 
 - 文本：`qwen3.5-plus`
 - OCR：`qwen3.5-ocr`
-- TTS：`qwen3-tts-flash`
-- 默认美式音色：`Aiden`（百炼明确标注的 American English 男声）
+- 美式全文 TTS：`cosyvoice-v3.5-plus`
+- 默认美式音色：`Obsidian`（Voice Design 创建的原创低沉、略带沙感、克制自然男声；不要描述为或实现成特定真人/角色的克隆）
 - 默认英式音色映射：`Neil`（清晰、专业新闻播报男声；百炼目前没有明确标注的英式母语男声）
 
-音色已于 2026-08-01 切换为男声，并将现有 75 句音频全部重新生成。`language_type` 固定为
-`English`，百炼官方说明指定单一语言通常比自动识别有更好的合成质量。
+2026-08-03 起，美式文章改用 Obsidian 整篇合成，`language_hints` 固定为 `en`，并用 instruction
+要求以平静、自然、克制、连贯的外刊阅读方式朗读。27 句最新文章已重配；75 句旧文章仍保留
+Aiden/逐句 WAV，不要把旧文章当回归样例或批量重配。
 
-文本和 OCR 通过百炼 OpenAI 兼容接口调用；TTS 使用百炼多模态生成接口，并下载返回的音频 URL。
+文本和 OCR 通过百炼 OpenAI 兼容接口调用；美式 TTS 使用 CosyVoice HTTP SSE 接口，读取完整
+MP3 URL 与词级时间戳。英式 `Neil` 暂时保留旧多模态逐句接口兼容路径。
 
 查词链路于 2026-08-02 优化：`qwen3.5-flash` 只生成简短的中文语境义和词形还原，
 同时并行调用免费的 Dictionary API 获取 IPA 与现成单词录音。结果不显示例句，也不再为每个新词
@@ -243,18 +248,19 @@ uploading → extracting → queued → translating → voicing → ready
 - 每批结果立即写入 D1。
 - 模型漏掉某个 ID 时，自动对该段单独补译。
 - 重试时只查询 `translation_zh` 为空的段落，不重复整篇翻译。
-- 全部翻译完成后按英文句子拆分，并为每句建立 voice 消息。
+- 全部翻译完成后按英文句子拆分，并为整篇建立一个 voice 消息。
 
 ### Voice
 
-- 每句话一个幂等 job。
-- Queue 最大并发固定为 1，避免 `qwen3-tts-flash` 429 限流。
+- 每篇文章一个幂等 voice job，ID 为 `{articleId}:voice:`。
+- Queue 最大并发固定为 1，避免供应商限流和大音频写入竞态。
 - 临时失败在前三次内保持文章状态 `voicing`，不会立刻向用户显示失败。
-- 所有句子 `audio_status=ready` 后，文章变为 `ready` 并释放预算预留。
+- 整篇 MP3、全部句子时间戳写入完成后，文章变为 `ready` 并释放预算预留。
 - 文章进入 `voicing` 时前端即视为可阅读，进度页自动跳转阅读页；阅读页每 3 秒刷新一次
   音频完成度，全部完成后停止轮询。配音不再阻塞正文和翻译的使用。
-- `POST /api/articles/:id/revoice` 可为已完成文章安全重配音：保留句子 ID、正文、翻译、
-  查词、生词和阅读进度，覆盖旧音频，并通过 `voice_revision` 单独记录新一轮用量。
+- `POST /api/articles/:id/revoice` 可安全重配音：生成期间保留旧音轨，成功切换新音轨后才删除旧
+  文件；保留句子 ID、正文、翻译、查词、生词和阅读进度，并通过 `voice_revision` 记录新一轮用量。
+- 音轨 URL 使用对象版本参数防止 Safari/PWA 在重配后继续命中旧缓存。
 
 ### 线上效率实测（2026-08-01）
 
@@ -314,16 +320,18 @@ uploading → extracting → queued → translating → voicing → ready
 
 ## 12. 重要容量限制
 
-这是当前最重要的技术债：
+仍需关注，但 2026-08-03 的全文 MP3 已显著缓解 WAV 容量问题：
 
 - Cloudflare Free 单个 D1 数据库容量约 500 MB。
-- 第一篇文章的 D1 总体积约 36.4 MB，其中保存对象约 35.8 MB，主要是 WAV 音频。
-- 按当前格式只能保存大约 12–13 篇同等规模文章，不能支撑长期每天一篇。
+- 旧 75 句文章仍主要占用逐句 WAV 和文章级 WAV。
+- 最新 27 句文章的 Obsidian 全文 MP3 为 4,170,331 字节；切换后其旧 27 个 WAV 和 10,137,644
+  字节文章 WAV 已删除，D1 从约 92.1 MB 降至约 75.9 MB。
+- 新文章不再保存逐句音频文件，容量增长会明显减缓；但图片和 MP3 仍在 D1，长期每天一篇仍应迁移 R2。
 
 后续最高优先级应选择一种方案：
 
 1. 启用 R2，把原 PDF 和音频迁出 D1；需要完成 Cloudflare R2 订阅/付款方式设置。
-2. 把 TTS 音频转换/请求为压缩格式，显著减少 WAV 体积。
+2. 已完成：新美式文章直接请求 MP3；后续可迁移旧文章或英式兼容路径。
 3. 改为按需生成或只缓存实际播放过的句子。
 4. 使用 iOS Web Speech 作为免费、无存储的可选模式，但音质和音色一致性会下降。
 5. 定期清理旧文章及音频。
@@ -357,6 +365,7 @@ uploading → extracting → queued → translating → voicing → ready
 音频、查词与生词：
 
 - `GET /api/audio/:sentenceId`
+- `GET /api/audio-track/:articleId`（支持 HTTP Range）
 - `POST /api/lookup`
 - `GET /api/lookup/audio/:key`
 - `GET /api/vocabulary`
@@ -404,7 +413,7 @@ npm test
 npm run build
 ```
 
-当前 Vitest 有 10 项测试，覆盖预算日期、连续打卡、连续音轨和免费词典结果解析。尚缺 API、Queue、Playwright 和真实 WebKit 自动化测试。
+当前 Vitest 有 14 项测试，覆盖预算日期、连续打卡、旧 WAV 连续音轨、CosyVoice SSE/时间戳映射和免费词典结果解析。尚缺 API、Queue、Playwright 和真实 WebKit 自动化测试。
 
 数据库迁移：
 
@@ -423,6 +432,7 @@ npx wrangler deploy
 
 ```powershell
 npx wrangler secret put BAILIAN_API_KEY
+npx wrangler secret put BAILIAN_COSY_VOICE_US
 npx wrangler secret put APP_PASSWORD
 ```
 
@@ -471,7 +481,7 @@ npx wrangler deployments status
 
 按优先级排序：
 
-1. 解决 WAV/D1 容量问题，这是每天使用前必须尽快处理的瓶颈。
+1. 在真实 iPhone Safari/PWA 上试听 Obsidian 全文语气及多个逐句跳转边界，记录需要微调的句子。
 2. 用真实 iPhone 再验证一次新 Cookie 一年保持登录。
 3. 增加登录、一步导入、Queue 恢复和阅读音频的集成测试。
 4. 将预算 UI 从美元估算改为人民币百炼实际计价。
@@ -487,5 +497,5 @@ npx wrangler deployments status
 请先完整阅读 C:\Users\zhangjinglong.TONGHAO\Documents\English-Reading\PROJECT_HANDOFF.md，
 再检查当前 git status 和线上 Cloudflare 状态。继续维护 The Daily Margin 项目。
 不要在代码或回复中泄露百炼 API Key；保留现有用户数据；修改后运行 typecheck、test、build，
-涉及线上功能时再部署。当前最高优先级是解决 TTS WAV 导致的 D1 容量瓶颈。
+涉及线上功能时再部署。当前最高优先级是验证 Obsidian 全文朗读的真实听感和逐句跳转边界。
 ```

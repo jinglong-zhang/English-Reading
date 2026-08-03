@@ -2,6 +2,7 @@ import type { MessageBatch } from "@cloudflare/workers-types";
 import type { QueueMessage } from "../shared/types";
 import type { Env } from "./env";
 import { createSpeech, recognizeImage, structuredResponse } from "./ai";
+import { createArticleNarration, type NarrationSentence } from "./articleNarration";
 import { buildArticleAudioTrack } from "./audioTrack";
 import {
   estimateArticleMicroUsd,
@@ -9,7 +10,7 @@ import {
   releaseReservation,
   reserveBudget
 } from "./budget";
-import { getObject, putObject } from "./objectStore";
+import { deleteObjects, getObject, putObject } from "./objectStore";
 
 const PAGE_PROCESSING_CONCURRENCY = 3;
 
@@ -305,7 +306,7 @@ async function translate(env: Env, message: QueueMessage) {
   const statements: D1PreparedStatement[] = [
     env.DB.prepare("DELETE FROM sentences WHERE article_id=?").bind(message.articleId)
   ];
-  const voiceMessages: QueueMessage[] = [];
+  let sentenceCount = 0;
   for (const paragraph of paragraphs.results) {
     if (!paragraph.translation_zh?.trim()) throw new Error(`第 ${paragraph.position + 1} 段尚未翻译`);
     const sentences = splitSentences(paragraph.source_text);
@@ -316,12 +317,7 @@ async function translate(env: Env, message: QueueMessage) {
           "INSERT INTO sentences(id,paragraph_id,article_id,position,source_text) VALUES (?,?,?,?,?)"
         ).bind(sentenceId, paragraph.id, message.articleId, position, sourceText)
       );
-      voiceMessages.push({
-        step: "voice",
-        articleId: message.articleId,
-        ownerEmail: message.ownerEmail,
-        sentenceId
-      });
+      sentenceCount += 1;
     });
   }
   statements.push(
@@ -329,13 +325,19 @@ async function translate(env: Env, message: QueueMessage) {
       "UPDATE articles SET status='voicing',error_message=NULL,updated_at=CURRENT_TIMESTAMP WHERE id=?"
     ).bind(message.articleId)
   );
+  statements.push(
+    env.DB.prepare(
+      "INSERT OR IGNORE INTO jobs(id,article_id,step,item_id,status) VALUES (?,?, 'voice','', 'queued')"
+    ).bind(`${message.articleId}:voice:`, message.articleId)
+  );
   await env.DB.batch(statements);
-  for (let index = 0; index < voiceMessages.length; index += 100) {
-    await env.PROCESSING_QUEUE.sendBatch(
-      voiceMessages.slice(index, index + 100).map((body) => ({ body }))
-    );
-  }
-  if (!voiceMessages.length) {
+  if (sentenceCount) {
+    await env.PROCESSING_QUEUE.send({
+      step: "voice",
+      articleId: message.articleId,
+      ownerEmail: message.ownerEmail
+    });
+  } else {
     await env.DB.prepare("UPDATE articles SET status='ready' WHERE id=?")
       .bind(message.articleId)
       .run();
@@ -343,7 +345,7 @@ async function translate(env: Env, message: QueueMessage) {
   }
 }
 
-async function voice(env: Env, message: QueueMessage) {
+async function voiceSentence(env: Env, message: QueueMessage) {
   if (!message.sentenceId) throw new Error("语音任务缺少句子编号");
   const sentence = await env.DB.prepare(
     `SELECT s.source_text,s.audio_status,s.voice_revision,a.owner_email,st.voice
@@ -382,25 +384,99 @@ async function voice(env: Env, message: QueueMessage) {
       audio.characters
     );
   }
-  const remaining = await env.DB.prepare(
-    "SELECT COUNT(*) AS count FROM sentences WHERE article_id=? AND audio_status!='ready'"
+}
+
+async function voiceArticleLegacy(env: Env, message: QueueMessage, sentenceIds: string[]) {
+  for (const sentenceId of sentenceIds) {
+    await voiceSentence(env, { ...message, sentenceId });
+  }
+  return buildArticleAudioTrack(env, message.articleId, message.ownerEmail);
+}
+
+async function voiceArticle(env: Env, message: QueueMessage) {
+  const rows = await env.DB.prepare(
+    `SELECT s.id,s.source_text AS sourceText,s.audio_r2_key AS audioKey,s.voice_revision AS voiceRevision,
+      p.position AS paragraphPosition,s.position AS sentencePosition,a.audio_track_key AS oldTrackKey,
+      st.accent
+     FROM sentences s JOIN paragraphs p ON p.id=s.paragraph_id
+     JOIN articles a ON a.id=s.article_id JOIN settings st ON st.owner_email=a.owner_email
+     WHERE s.article_id=? ORDER BY p.position,s.position`
   )
     .bind(message.articleId)
-    .first<{ count: number }>();
-  if (Number(remaining?.count || 0) === 0) {
-    const article = await env.DB.prepare("SELECT audio_track_key AS audioTrackKey FROM articles WHERE id=?")
-      .bind(message.articleId)
-      .first<{ audioTrackKey: string | null }>();
-    if (!article?.audioTrackKey) {
-      await buildArticleAudioTrack(env, message.articleId, message.ownerEmail);
+    .all<{
+      id: string;
+      sourceText: string;
+      audioKey: string | null;
+      voiceRevision: number;
+      paragraphPosition: number;
+      sentencePosition: number;
+      oldTrackKey: string | null;
+      accent: "en-US" | "en-GB";
+    }>();
+  if (!rows.results.length) throw new Error("文章没有可配音的句子");
+  const revision = Math.max(...rows.results.map((row) => Number(row.voiceRevision || 0)));
+  const oldTrackKey = rows.results[0].oldTrackKey;
+  const oldSentenceKeys = rows.results
+    .map((row) => row.audioKey)
+    .filter((key): key is string => Boolean(key));
+
+  let newTrackKey: string;
+  if (rows.results[0].accent === "en-GB") {
+    newTrackKey = await voiceArticleLegacy(
+      env,
+      message,
+      rows.results.map((row) => row.id)
+    );
+  } else {
+    const narration = await createArticleNarration(
+      env,
+      message.articleId,
+      message.ownerEmail,
+      revision,
+      rows.results as NarrationSentence[]
+    );
+    for (let index = 0; index < narration.timings.length; index += 40) {
+      await env.DB.batch(
+        narration.timings.slice(index, index + 40).map((timing) =>
+          env.DB.prepare(
+            `UPDATE sentences SET audio_r2_key=NULL,audio_status='ready',audio_start_ms=?,
+             audio_end_ms=?,duration_ms=? WHERE id=?`
+          ).bind(timing.startMs, timing.endMs, timing.durationMs, timing.id)
+        )
+      );
     }
-    await env.DB.prepare(
-      "UPDATE articles SET status='ready',error_message=NULL,updated_at=CURRENT_TIMESTAMP WHERE id=?"
-    )
-      .bind(message.articleId)
-      .run();
-    await releaseReservation(env, message.ownerEmail, message.articleId);
+    newTrackKey = narration.key;
+    await recordUsage(
+      env,
+      message.ownerEmail,
+      message.articleId,
+      "speech",
+      narration.characters * 12,
+      `voice-article:${message.articleId}:${revision}`,
+      narration.characters
+    );
   }
+
+  await env.DB.prepare(
+    `UPDATE articles SET audio_track_key=?,status='ready',error_message=NULL,
+     updated_at=CURRENT_TIMESTAMP WHERE id=?`
+  )
+    .bind(newTrackKey, message.articleId)
+    .run();
+  await releaseReservation(env, message.ownerEmail, message.articleId);
+  const obsoleteKeys = [oldTrackKey, ...oldSentenceKeys].filter(
+    (key): key is string => Boolean(key && key !== newTrackKey)
+  );
+  try {
+    await deleteObjects(env, [...new Set(obsoleteKeys)]);
+  } catch (error) {
+    console.error("Failed to clean obsolete narration objects", error);
+  }
+}
+
+async function voice(env: Env, message: QueueMessage) {
+  if (message.sentenceId) return voiceSentence(env, message);
+  return voiceArticle(env, message);
 }
 
 async function processMessage(env: Env, message: QueueMessage) {
