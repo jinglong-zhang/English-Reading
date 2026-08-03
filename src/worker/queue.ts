@@ -423,69 +423,95 @@ async function glossary(env: Env, message: QueueMessage) {
     .bind(message.ownerEmail)
     .all<{ cacheKey: string }>();
   const existingKeys = new Set(existing.results.map((row) => row.cacheKey));
-  for (let sentenceIndex = 0; sentenceIndex < rows.results.length; sentenceIndex++) {
-    const sentence = rows.results[sentenceIndex];
+  type GlossaryItem = {
+    sentenceId: string;
+    sentence: string;
+    translation: string;
+    candidates: string[];
+  };
+  const items: GlossaryItem[] = rows.results.flatMap((sentence) => {
     const candidates = lookupCandidates(sentence.sourceText).filter(
       (word) => !existingKeys.has(`${word}:${sentence.sourceText.toLowerCase()}`)
     );
-    for (let chunkIndex = 0; chunkIndex < candidates.length; chunkIndex += 8) {
-      const chunk = candidates.slice(chunkIndex, chunkIndex + 8);
-      const item = {
+    const chunks: GlossaryItem[] = [];
+    for (let index = 0; index < candidates.length; index += 40) {
+      chunks.push({
         sentenceId: sentence.id,
         sentence: sentence.sourceText,
         translation: sentence.translationZh || "",
-        candidates: chunk
-      };
-      const result = await structuredResponse<{
-        entries: Array<{
-          sentenceId: string;
-          word: string;
-          lemma: string;
-          ipa: string;
-          meaningZh: string;
-        }>;
-      }>(env, {
-        prompt:
-          "Create a reading glossary for every supplied candidate word. Use the sentence and Chinese paragraph translation to give only the concise Simplified Chinese meaning used in context. Preserve sentenceId and word exactly. IPA must be enclosed in slashes. Return one entry for every candidate.\n\n" +
-          JSON.stringify(item),
-        schemaName: "article_reading_glossary",
-        schema: glossarySchema,
-        model: "qwen3.5-flash",
-        maxTokens: 900
+        candidates: candidates.slice(index, index + 40)
       });
-      const inserts = result.data.entries.flatMap((entry) => {
-        const word = entry.word.toLowerCase().replace("’", "'").replace(/[^a-z'-]/g, "");
-        if (!chunk.includes(word) || !entry.meaningZh?.trim()) return [];
-        const cacheKey = `${word}:${sentence.sourceText.toLowerCase()}`;
-        existingKeys.add(cacheKey);
-        return [
-          env.DB.prepare(
-            `INSERT INTO lookup_cache(id,owner_email,cache_key,surface,lemma,ipa,meaning_zh,sentence)
-             VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(owner_email,cache_key) DO NOTHING`
-          ).bind(
-            crypto.randomUUID(),
-            message.ownerEmail,
-            cacheKey,
-            word,
-            entry.lemma.trim() || word,
-            entry.ipa.trim(),
-            entry.meaningZh.trim(),
-            sentence.sourceText
-          )
-        ];
-      });
-      if (inserts.length) await env.DB.batch(inserts);
-      await recordUsage(
-        env,
-        message.ownerEmail,
-        message.articleId,
-        "lookup",
-        result.inputTokens + result.outputTokens * 6,
-        `glossary-v2:${message.articleId}:${sentenceIndex}:${Math.floor(chunkIndex / 8)}`,
-        result.inputTokens,
-        result.outputTokens
-      );
     }
+    return chunks;
+  });
+  const batches: GlossaryItem[][] = [];
+  for (const item of items) {
+    const current = batches[batches.length - 1];
+    const currentSize = current?.reduce((sum, entry) => sum + entry.candidates.length, 0) || 0;
+    if (!current || currentSize + item.candidates.length > 40) batches.push([item]);
+    else current.push(item);
+  }
+  for (let batchIndex = 0; batchIndex < batches.length; batchIndex++) {
+    const batch = batches[batchIndex];
+    const result = await structuredResponse<{
+      entries: Array<{
+        sentenceId: string;
+        word: string;
+        lemma: string;
+        ipa: string;
+        meaningZh: string;
+      }>;
+    }>(env, {
+      prompt:
+        "Create a reading glossary for every supplied candidate word. Use the sentence and Chinese paragraph translation to give only the concise Simplified Chinese meaning used in context. Preserve sentenceId and word exactly. IPA must be enclosed in slashes. Return one entry for every candidate.\n\n" +
+        JSON.stringify(batch),
+      schemaName: "article_reading_glossary",
+      schema: glossarySchema,
+      model: "qwen3.5-flash",
+      maxTokens: 7000
+    });
+    const sentenceById = new Map(batch.map((item) => [item.sentenceId, item]));
+    const acceptedKeys = new Set<string>();
+    const inserts = result.data.entries.flatMap((entry) => {
+      const item = sentenceById.get(entry.sentenceId);
+      if (!item) return [];
+      const word = entry.word.toLowerCase().replace("’", "'").replace(/[^a-z'-]/g, "");
+      if (!item.candidates.includes(word) || !entry.meaningZh?.trim()) return [];
+      const cacheKey = `${word}:${item.sentence.toLowerCase()}`;
+      if (acceptedKeys.has(cacheKey)) return [];
+      acceptedKeys.add(cacheKey);
+      existingKeys.add(cacheKey);
+      return [
+        env.DB.prepare(
+          `INSERT INTO lookup_cache(id,owner_email,cache_key,surface,lemma,ipa,meaning_zh,sentence)
+           VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(owner_email,cache_key) DO NOTHING`
+        ).bind(
+          crypto.randomUUID(),
+          message.ownerEmail,
+          cacheKey,
+          word,
+          entry.lemma.trim() || word,
+          entry.ipa.trim(),
+          entry.meaningZh.trim(),
+          item.sentence
+        )
+      ];
+    });
+    const expectedCount = batch.reduce((sum, item) => sum + item.candidates.length, 0);
+    if (acceptedKeys.size !== expectedCount) {
+      throw new Error(`Glossary response incomplete: expected ${expectedCount}, received ${acceptedKeys.size}`);
+    }
+    if (inserts.length) await env.DB.batch(inserts);
+    await recordUsage(
+      env,
+      message.ownerEmail,
+      message.articleId,
+      "lookup",
+      result.inputTokens + result.outputTokens * 6,
+      `glossary-v3:${message.articleId}:${batchIndex}`,
+      result.inputTokens,
+      result.outputTokens
+    );
   }
 }
 

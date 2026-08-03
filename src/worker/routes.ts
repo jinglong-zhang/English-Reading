@@ -5,7 +5,6 @@ import type { AppBindings } from "./auth";
 import { authenticate } from "./auth";
 import { currentSpend, estimateArticleMicroUsd, recordUsage, reserveBudget, shanghaiDate } from "./budget";
 import { structuredResponse } from "./ai";
-import { createObsidianPronunciation } from "./articleNarration";
 import { lookupFreeDictionary } from "./dictionary";
 import { computeStreak } from "./stats";
 import { deleteObjects, getObject, getObjectRange, putObject } from "./objectStore";
@@ -526,46 +525,6 @@ const lookupSchema = {
   required: ["lemma", "ipa", "meaningZh"]
 };
 
-async function ensureObsidianLookupAudio(
-  env: AppBindings["Bindings"],
-  email: string,
-  id: string,
-  lemma: string
-) {
-  const claim = await env.DB.prepare(
-    `UPDATE lookup_cache SET audio_r2_key='processing'
-     WHERE id=? AND owner_email=?
-       AND (audio_r2_key IS NULL OR (audio_r2_key<>'processing' AND instr(audio_r2_key,'lookup-audio/')<>1))`
-  )
-    .bind(id, email)
-    .run();
-  if (!Number(claim.meta.changes || 0)) return;
-  try {
-    const pronunciation = await createObsidianPronunciation(env, lemma);
-    const objectKey = `lookup-audio/${email}/${id}.mp3`;
-    await putObject(env, objectKey, pronunciation.bytes, "audio/mpeg", true);
-    await env.DB.prepare("UPDATE lookup_cache SET audio_r2_key=? WHERE id=? AND owner_email=?")
-      .bind(objectKey, id, email)
-      .run();
-    await recordUsage(
-      env,
-      email,
-      null,
-      "speech",
-      pronunciation.characters * 12,
-      `lookup-pronunciation:${id}`,
-      pronunciation.characters
-    );
-  } catch (error) {
-    await env.DB.prepare(
-      "UPDATE lookup_cache SET audio_r2_key=NULL WHERE id=? AND owner_email=? AND audio_r2_key='processing'"
-    )
-      .bind(id, email)
-      .run();
-    console.error("Failed to prepare Obsidian lookup pronunciation", error);
-  }
-}
-
 api.post("/lookup", async (c) => {
   const email = c.get("userEmail");
   try {
@@ -577,31 +536,20 @@ api.post("/lookup", async (c) => {
       .parse(await c.req.json());
     const normalized = input.surface.toLowerCase().replace("’", "'").replace(/[^a-z'-]/g, "");
     const cacheKey = `${normalized}:${input.sentence.toLowerCase()}`;
-    const [cache, settings] = await Promise.all([
-      c.env.DB.prepare(
-        `SELECT id,surface,lemma,ipa,meaning_zh AS meaningZh,sentence,audio_r2_key AS audioKey
-         FROM lookup_cache WHERE owner_email=? AND cache_key=?`
-      )
-        .bind(email, cacheKey)
-        .first<any>(),
-      c.env.DB.prepare(
-        "SELECT accent,monthly_budget_micro_usd AS budget FROM settings WHERE owner_email=?"
-      )
-        .bind(email)
-        .first<{ accent: "en-US" | "en-GB"; budget: number }>()
-    ]);
+    const cache = await c.env.DB.prepare(
+      `SELECT surface,lemma,ipa,meaning_zh AS meaningZh,sentence
+       FROM lookup_cache WHERE owner_email=? AND cache_key=?`
+    )
+      .bind(email, cacheKey)
+      .first<any>();
     if (cache) {
-      const audioUrl = cache.audioKey?.startsWith("lookup-audio/")
-        ? `/api/lookup/audio/${cache.id}`
-        : settings?.accent === "en-GB" && cache.audioKey?.startsWith("https://")
-          ? `/api/lookup/audio/${cache.id}`
-          : null;
-      if (settings?.accent === "en-US" && !audioUrl) {
-        c.executionCtx.waitUntil(ensureObsidianLookupAudio(c.env, email, cache.id, cache.lemma));
-      }
-      const { id: _id, audioKey: _audioKey, ...result } = cache;
-      return c.json({ ...result, audioUrl });
+      return c.json({ ...cache, audioUrl: null });
     }
+    const settings = await c.env.DB.prepare(
+      "SELECT accent,monthly_budget_micro_usd AS budget FROM settings WHERE owner_email=?"
+    )
+      .bind(email)
+      .first<{ accent: "en-US" | "en-GB"; budget: number }>();
     if ((await currentSpend(c.env, email)) + 50_000 > Number(settings?.budget || 5_000_000)) {
       throw new Error("本月 AI 预算不足，暂时不能查询新单词");
     }
@@ -618,7 +566,7 @@ api.post("/lookup", async (c) => {
     ]);
     const lemma = result.data.lemma.trim() || normalized;
     const ipa = initialDictionary?.ipa || result.data.ipa;
-    const audioKey = settings?.accent === "en-GB" ? initialDictionary?.audioUrl || null : null;
+    const audioKey = null;
     const id = crypto.randomUUID();
     await c.env.DB.batch([
       c.env.DB.prepare(
@@ -647,16 +595,13 @@ api.post("/lookup", async (c) => {
         `lookup:${id}`
       )
     ]);
-    if (settings?.accent === "en-US") {
-      c.executionCtx.waitUntil(ensureObsidianLookupAudio(c.env, email, id, lemma));
-    }
     return c.json({
       surface: input.surface,
       lemma,
       ipa,
       meaningZh: result.data.meaningZh,
       sentence: input.sentence,
-      audioUrl: audioKey ? `/api/lookup/audio/${id}` : null
+      audioUrl: null
     });
   } catch (error) {
     return jsonError(c, error);

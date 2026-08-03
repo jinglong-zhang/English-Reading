@@ -2,6 +2,7 @@ import { BookMarked, Check, RotateCcw, Search, Trash2, Volume2 } from "lucide-re
 import { useCallback, useEffect, useState } from "react";
 import { api } from "../api";
 import { EmptyState, Loading, Notice, PageTitle } from "../components";
+import { speakEnglishWord } from "../speech";
 
 type VocabItem = {
   id: string;
@@ -89,11 +90,7 @@ export default function VocabularyPage() {
                 </div>
                 <button
                   className="pronounce small"
-                  onClick={() => {
-                    const utterance = new SpeechSynthesisUtterance(item.lemma);
-                    utterance.lang = "en-US";
-                    speechSynthesis.speak(utterance);
-                  }}
+                  onClick={() => speakEnglishWord(item.lemma)}
                   aria-label="播放发音"
                 >
                   <Volume2 size={18} />

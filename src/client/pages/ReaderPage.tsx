@@ -22,6 +22,7 @@ import { useNavigate, useParams } from "react-router-dom";
 import type { ArticleDetail, LookupResult, Sentence, Settings } from "../../shared/types";
 import { api } from "../api";
 import { Loading, Notice, StatusPill } from "../components";
+import { speakEnglishWord } from "../speech";
 
 type SelectedWord = { surface: string; sentence: Sentence };
 
@@ -50,12 +51,9 @@ export default function ReaderPage() {
   const [selected, setSelected] = useState<SelectedWord | null>(null);
   const [lookup, setLookup] = useState<LookupResult | null>(null);
   const [lookupBusy, setLookupBusy] = useState(false);
-  const [pronunciationBusy, setPronunciationBusy] = useState(false);
   const [saved, setSaved] = useState(false);
   const [error, setError] = useState("");
   const audioRef = useRef<HTMLAudioElement>(null);
-  const pronunciationAudioRef = useRef<HTMLAudioElement | null>(null);
-  const pronunciationRequestRef = useRef(0);
   const playRequestRef = useRef(0);
   const playModeRef = useRef<"continuous" | "single">("continuous");
   const singleSentenceRef = useRef<number | null>(null);
@@ -67,41 +65,10 @@ export default function ReaderPage() {
   );
 
   const stopPronunciation = useCallback(() => {
-    pronunciationRequestRef.current += 1;
-    const audio = pronunciationAudioRef.current;
-    pronunciationAudioRef.current = null;
-    if (audio) {
-      audio.pause();
-      audio.removeAttribute("src");
-      audio.load();
-    }
     window.speechSynthesis.cancel();
-    setPronunciationBusy(false);
   }, []);
 
   useEffect(() => stopPronunciation, [stopPronunciation]);
-
-  useEffect(() => {
-    if (!selected || !lookup || lookup.audioUrl || settings?.accent !== "en-US") return;
-    let cancelled = false;
-    const refreshAudio = () => {
-      void api<LookupResult>("/lookup", {
-        method: "POST",
-        body: JSON.stringify({ surface: selected.surface, sentence: selected.sentence.sourceText })
-      })
-        .then((refreshed) => {
-          if (!cancelled && refreshed.audioUrl) {
-            setLookup((current) => (current ? { ...current, audioUrl: refreshed.audioUrl } : current));
-          }
-        })
-        .catch(() => undefined);
-    };
-    const timers = [4000, 15000].map((delay) => window.setTimeout(refreshAudio, delay));
-    return () => {
-      cancelled = true;
-      timers.forEach((timer) => window.clearTimeout(timer));
-    };
-  }, [lookup?.audioUrl, selected, settings?.accent]);
 
   const loadArticle = useCallback(async () => {
     try {
@@ -261,46 +228,7 @@ export default function ReaderPage() {
 
   function pronounceLookup() {
     if (!lookup) return;
-    stopPronunciation();
-    setPronunciationBusy(true);
-    const requestId = pronunciationRequestRef.current;
-    let fallbackStarted = false;
-    const speakWithDeviceVoice = () => {
-      if (fallbackStarted || requestId !== pronunciationRequestRef.current) return;
-      fallbackStarted = true;
-      const audio = pronunciationAudioRef.current;
-      pronunciationAudioRef.current = null;
-      if (audio) audio.pause();
-      window.speechSynthesis.cancel();
-      setPronunciationBusy(false);
-      const utterance = new SpeechSynthesisUtterance(lookup.lemma);
-      utterance.lang = settings?.accent || "en-US";
-      utterance.rate = 0.9;
-      window.setTimeout(() => {
-        if (requestId === pronunciationRequestRef.current) {
-          window.speechSynthesis.speak(utterance);
-        }
-      }, 40);
-    };
-    if (lookup.audioUrl) {
-      const audio = new Audio(lookup.audioUrl);
-      pronunciationAudioRef.current = audio;
-      audio.preload = "auto";
-      audio.playbackRate = 1;
-      audio.addEventListener("playing", () => setPronunciationBusy(false), { once: true });
-      audio.addEventListener("error", speakWithDeviceVoice, { once: true });
-      audio.addEventListener(
-        "ended",
-        () => {
-          if (pronunciationAudioRef.current === audio) pronunciationAudioRef.current = null;
-          setPronunciationBusy(false);
-        },
-        { once: true }
-      );
-      void audio.play().catch(speakWithDeviceVoice);
-      return;
-    }
-    speakWithDeviceVoice();
+    speakEnglishWord(lookup.lemma, settings?.accent || "en-US");
   }
 
   async function complete() {
@@ -604,14 +532,9 @@ export default function ReaderPage() {
                   <button
                     className="pronounce"
                     onClick={pronounceLookup}
-                    disabled={pronunciationBusy}
                     aria-label={`播放 ${lookup.lemma} 的发音`}
                   >
-                    {pronunciationBusy ? (
-                      <LoaderCircle className="spin" size={21} />
-                    ) : (
-                      <Volume2 size={21} />
-                    )}
+                    <Volume2 size={21} />
                   </button>
                 </div>
                 <div className="lookup-meaning">

@@ -213,9 +213,8 @@ MP3 URL 与词级时间戳。英式 `Neil` 暂时保留旧多模态逐句接口�
 为 120 tokens；同时并行调用免费的 Dictionary API，等待上限 900 ms，不再因词形变化串行进行
 第二次请求。新增独立 glossary Queue：文章翻译完成后预先为每句较长的实词生成本句中文义并写入
 `lookup_cache`，正常阅读点击直接命中 D1，不再实时等待 AI。glossary 失败不影响文章 `ready`。
-美式单词发音不再在按钮点击路径生成：未缓存时按钮立即使用设备英文系统语音，同时后台生成
-Obsidian MP3；缓存完成后同一查词面板会静默刷新，后续点击直接播放 Obsidian。英式设置仍优先
-使用免费词典录音。
+单词发音在阅读页和生词本统一使用设备本地英语语音：优先匹配所选口音和设备上的优质语音，点击
+后立即播放，不请求或后台生成 Obsidian 单词 MP3。Obsidian 仅用于整篇外刊朗读。
 结果不显示例句。欧路官方 OpenAPI 只开放生词本、笔记和
 语音评分等能力，没有返回词义/音标/发音的正式查词 API，因此未采用网页抓取方案。
 
@@ -259,8 +258,9 @@ uploading → extracting → queued → translating → voicing → ready
 
 ### Glossary
 
-- job ID 为 `{articleId}:glossary:`，逐句按每次最多 8 个候选词生成词形、IPA 和本句中文义；真实
-  2–6 句批次均出现过不完整 JSON，因此不要改回按句批量。重试会跳过已经写入的 cache key。
+- job ID 为 `{articleId}:glossary:`；候选词跨句打包，每批最多 40 个，输出上限 7000 tokens，预计
+  27 句、约 283 个候选词从 29 次模型调用降至约 7–8 次。响应数量不完整会令任务重试，重试会跳过
+  已经写入的 cache key。旧版较大批次的不完整 JSON 主要符合输出 token 上限截断特征。
 - 预热结果直接写入与实时查词共用的 `lookup_cache`，已有人工查词结果不会被覆盖。
 - 失败只记录 glossary job，不改变文章状态；实时查词仍是兜底路径。
 
@@ -427,7 +427,7 @@ npm test
 npm run build
 ```
 
-当前 Vitest 有 17 项测试，覆盖预算日期、连续打卡、旧 WAV 连续音轨、CosyVoice SSE/时间戳映射、非流式 Obsidian 发音响应、glossary 候选词和免费词典结果解析。尚缺 API、Queue、Playwright 和真实 WebKit 自动化测试。
+当前 Vitest 有 16 项测试，覆盖预算日期、连续打卡、旧 WAV 连续音轨、CosyVoice SSE/时间戳映射、glossary 候选词和免费词典结果解析。尚缺 API、Queue、Playwright 和真实 WebKit 自动化测试。
 
 数据库迁移：
 
