@@ -6,6 +6,7 @@ interface StructuredOptions {
   prompt: string;
   schemaName: string;
   schema: JsonSchema;
+  model?: string;
 }
 
 export interface SpeechResult {
@@ -70,7 +71,7 @@ export async function structuredResponse<T>(
       "Content-Type": "application/json"
     },
     body: JSON.stringify({
-      model: env.BAILIAN_TEXT_MODEL || "qwen3.5-plus",
+      model: options.model || env.BAILIAN_TEXT_MODEL || "qwen3.5-plus",
       enable_thinking: false,
       messages: [
         {
@@ -162,8 +163,8 @@ export async function createSpeech(
           text,
           voice:
             voice === "fable"
-              ? env.BAILIAN_TTS_VOICE_GB || "Serena"
-              : env.BAILIAN_TTS_VOICE_US || "Cherry",
+              ? env.BAILIAN_TTS_VOICE_GB || "Neil"
+              : env.BAILIAN_TTS_VOICE_US || "Aiden",
           language_type: "English"
         }
       })

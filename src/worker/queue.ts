@@ -2,6 +2,7 @@ import type { MessageBatch } from "@cloudflare/workers-types";
 import type { QueueMessage } from "../shared/types";
 import type { Env } from "./env";
 import { createSpeech, recognizeImage, structuredResponse } from "./ai";
+import { buildArticleAudioTrack } from "./audioTrack";
 import {
   estimateArticleMicroUsd,
   recordUsage,
@@ -9,6 +10,8 @@ import {
   reserveBudget
 } from "./budget";
 import { getObject, putObject } from "./objectStore";
+
+const PAGE_PROCESSING_CONCURRENCY = 3;
 
 const extractionSchema = {
   type: "object",
@@ -38,6 +41,13 @@ const translationSchema = {
     }
   },
   required: ["translations"]
+};
+
+const titleTranslationSchema = {
+  type: "object",
+  additionalProperties: false,
+  properties: { translationZh: { type: "string" } },
+  required: ["translationZh"]
 };
 
 function cleanParagraphs(values: string[]) {
@@ -117,9 +127,7 @@ async function extract(env: Env, message: QueueMessage) {
       r2_key: string | null;
     }>();
 
-  let title = "";
-  const allParagraphs: string[] = [];
-  for (const page of pages.results) {
+  const processPage = async (page: (typeof pages.results)[number]) => {
     let pageText = page.extracted_text?.trim() || "";
     if (!pageText && page.r2_key) {
       const object = await getObject(env, page.r2_key);
@@ -144,8 +152,6 @@ async function extract(env: Env, message: QueueMessage) {
       schemaName: "article_page_extraction",
       schema: extractionSchema
     });
-    if (!title && result.data.title.trim()) title = result.data.title.trim();
-    allParagraphs.push(...cleanParagraphs(result.data.paragraphs));
     await recordUsage(
       env,
       message.ownerEmail,
@@ -156,7 +162,22 @@ async function extract(env: Env, message: QueueMessage) {
       result.inputTokens,
       result.outputTokens
     );
+    return {
+      title: result.data.title.trim(),
+      paragraphs: cleanParagraphs(result.data.paragraphs)
+    };
+  };
+
+  const processedPages: Array<{ title: string; paragraphs: string[] }> = [];
+  for (let index = 0; index < pages.results.length; index += PAGE_PROCESSING_CONCURRENCY) {
+    processedPages.push(
+      ...(await Promise.all(
+        pages.results.slice(index, index + PAGE_PROCESSING_CONCURRENCY).map(processPage)
+      ))
+    );
   }
+  const title = processedPages.find((page) => page.title)?.title || "";
+  const allParagraphs = processedPages.flatMap((page) => page.paragraphs);
 
   if (!allParagraphs.length) throw new Error("没有识别到可用的英文正文");
   const statements = [
@@ -194,6 +215,37 @@ async function translate(env: Env, message: QueueMessage) {
   )
     .bind(message.articleId)
     .run();
+  const article = await env.DB.prepare(
+    "SELECT title,title_zh AS titleZh FROM articles WHERE id=?"
+  )
+    .bind(message.articleId)
+    .first<{ title: string; titleZh: string | null }>();
+  if (!article) throw new Error("文章不存在");
+  if (!article.titleZh?.trim()) {
+    const titleResult = await structuredResponse<{ translationZh: string }>(env, {
+      prompt: `Translate this English magazine article title into concise, natural Simplified Chinese. Preserve the original meaning and tone. Return only the translation field. Do not add quotation marks or commentary.\n\nTITLE: ${article.title}`,
+      schemaName: "article_title_translation",
+      schema: titleTranslationSchema,
+      model: "qwen3.5-flash"
+    });
+    const titleZh = titleResult.data.translationZh?.trim();
+    if (!titleZh) throw new Error("标题翻译未返回");
+    await env.DB.prepare(
+      "UPDATE articles SET title_zh=?,updated_at=CURRENT_TIMESTAMP WHERE id=?"
+    )
+      .bind(titleZh, message.articleId)
+      .run();
+    await recordUsage(
+      env,
+      message.ownerEmail,
+      message.articleId,
+      "text",
+      titleResult.inputTokens + titleResult.outputTokens * 6,
+      `translate:${message.articleId}:title`,
+      titleResult.inputTokens,
+      titleResult.outputTokens
+    );
+  }
   const paragraphs = await env.DB.prepare(
     "SELECT id,position,source_text,translation_zh FROM paragraphs WHERE article_id=? ORDER BY position"
   )
@@ -294,13 +346,19 @@ async function translate(env: Env, message: QueueMessage) {
 async function voice(env: Env, message: QueueMessage) {
   if (!message.sentenceId) throw new Error("语音任务缺少句子编号");
   const sentence = await env.DB.prepare(
-    `SELECT s.source_text,s.audio_status,a.owner_email,st.voice
+    `SELECT s.source_text,s.audio_status,s.voice_revision,a.owner_email,st.voice
      FROM sentences s JOIN articles a ON a.id=s.article_id
      JOIN settings st ON st.owner_email=a.owner_email
      WHERE s.id=? AND s.article_id=?`
   )
     .bind(message.sentenceId, message.articleId)
-    .first<{ source_text: string; audio_status: string; owner_email: string; voice: "nova" | "fable" }>();
+    .first<{
+      source_text: string;
+      audio_status: string;
+      voice_revision: number;
+      owner_email: string;
+      voice: "nova" | "fable";
+    }>();
   if (!sentence) throw new Error("句子不存在");
   if (sentence.audio_status !== "ready") {
     await env.DB.prepare("UPDATE sentences SET audio_status='processing' WHERE id=?")
@@ -320,7 +378,7 @@ async function voice(env: Env, message: QueueMessage) {
       message.articleId,
       "speech",
       audio.characters * 12,
-      `voice:${message.sentenceId}`,
+      `voice:${message.sentenceId}:${sentence.voice_revision}`,
       audio.characters
     );
   }
@@ -330,6 +388,12 @@ async function voice(env: Env, message: QueueMessage) {
     .bind(message.articleId)
     .first<{ count: number }>();
   if (Number(remaining?.count || 0) === 0) {
+    const article = await env.DB.prepare("SELECT audio_track_key AS audioTrackKey FROM articles WHERE id=?")
+      .bind(message.articleId)
+      .first<{ audioTrackKey: string | null }>();
+    if (!article?.audioTrackKey) {
+      await buildArticleAudioTrack(env, message.articleId, message.ownerEmail);
+    }
     await env.DB.prepare(
       "UPDATE articles SET status='ready',error_message=NULL,updated_at=CURRENT_TIMESTAMP WHERE id=?"
     )

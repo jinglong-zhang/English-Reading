@@ -22,6 +22,7 @@ export interface QueueMessage {
 export interface ArticleSummary {
   id: string;
   title: string;
+  titleZh: string | null;
   source: string | null;
   publishedAt: string | null;
   status: ArticleStatus;
@@ -39,6 +40,8 @@ export interface Sentence {
   sourceText: string;
   audioReady: boolean;
   durationMs: number | null;
+  audioStartMs: number | null;
+  audioEndMs: number | null;
 }
 
 export interface Paragraph {
@@ -51,6 +54,7 @@ export interface Paragraph {
 
 export interface ArticleDetail extends ArticleSummary {
   originalFilename: string | null;
+  audioTrackReady: boolean;
   paragraphs: Paragraph[];
 }
 
@@ -69,7 +73,7 @@ export interface LookupResult {
   ipa: string;
   meaningZh: string;
   sentence: string;
-  audioUrl: string;
+  audioUrl: string | null;
 }
 
 export interface DashboardData {

@@ -58,14 +58,14 @@ export default function SettingsPage() {
                 onClick={() => setSettings({ ...settings, accent: "en-US", voice: "nova" })}
               >
                 <span>美式英语</span>
-                <small>Nova · 自然女声</small>
+                <small>Aiden · 美式男声</small>
               </button>
               <button
                 className={settings.accent === "en-GB" ? "active" : ""}
                 onClick={() => setSettings({ ...settings, accent: "en-GB", voice: "fable" })}
               >
                 <span>英式英语</span>
-                <small>Fable · 叙事声线</small>
+                <small>Neil · 清晰男声</small>
               </button>
             </div>
             <label className="setting-row">
@@ -84,25 +84,6 @@ export default function SettingsPage() {
                     {rate}×
                   </option>
                 ))}
-              </select>
-            </label>
-            <label className="setting-row">
-              <span>
-                <strong>句间停顿</strong>
-                <small>给跟读留出呼吸时间</small>
-              </span>
-              <select
-                value={settings.sentenceGapMs}
-                onChange={(event) =>
-                  setSettings({
-                    ...settings,
-                    sentenceGapMs: Number(event.target.value) as Settings["sentenceGapMs"]
-                  })
-                }
-              >
-                <option value={0}>无停顿</option>
-                <option value={1000}>1 秒</option>
-                <option value={2000}>2 秒</option>
               </select>
             </label>
           </section>
@@ -182,7 +163,7 @@ export default function SettingsPage() {
             <ShieldCheck size={23} />
             <div>
               <strong>个人空间已受保护</strong>
-              <p>Cloudflare Access 验证白名单邮箱；原文与音频通过私有接口读取。</p>
+              <p>一年期安全 Cookie 保护个人空间；原文与音频通过私有接口读取。</p>
             </div>
             <Check size={20} />
           </section>

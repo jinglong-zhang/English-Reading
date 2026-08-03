@@ -17,7 +17,7 @@ const statusLabels: Record<ArticleStatus, string> = {
   needs_review: "等待校对",
   queued: "排队中",
   translating: "正在翻译",
-  voicing: "正在配音",
+  voicing: "可阅读 · 配音中",
   ready: "可以阅读",
   failed: "处理失败"
 };
@@ -117,16 +117,17 @@ export function ArticleCard({
             <span>{formatDate(article.publishedAt || article.createdAt)}</span>
           </div>
           <h3>{article.title}</h3>
+          {article.titleZh && <p className="article-card-title-translation">{article.titleZh}</p>}
           <div className="article-footer">
             <StatusPill status={article.status} />
-            {article.status === "ready" && (
+            {(article.status === "ready" || article.status === "voicing") && (
               <span className="progress-label">{Math.round(article.progress * 100)}%</span>
             )}
           </div>
         </div>
         <ChevronRight size={20} className="muted" />
       </Link>
-      {article.status === "ready" && (
+      {(article.status === "ready" || article.status === "voicing") && (
         <div className="progress-track">
           <span style={{ width: `${article.progress * 100}%` }} />
         </div>

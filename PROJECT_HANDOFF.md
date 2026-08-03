@@ -1,6 +1,9 @@
 # The Daily Margin：开发与交接文档
 
-最后更新：2026-08-01（Asia/Shanghai）
+最后更新：2026-08-03（Asia/Shanghai）
+
+回归测试约定：涉及真实文章的数据验证只使用最新的 3 页、27 句文章
+`d8b63b9c-1e8d-476d-a623-913ebb05d2bc`，不再使用 75 句旧文章作为测试样例。
 
 ## 1. 项目目标与当前状态
 
@@ -15,7 +18,14 @@
 - 自动识别标题、清理页眉页脚、恢复英文段落。
 - 自动翻译，不再经过人工校对或确认页。
 - 使用 Qwen TTS 生成逐句音频，并在阅读页逐句播放、高亮和滚动。
+- 每句英文前有独立播放按钮，可随时跳回并重听任意一句；后台尚未完成连续音轨时按钮禁用。
+- 阅读页可从顶部隐藏底部全文朗读播放器，隐藏偏好保存在当前设备；每句独立播放按钮始终保留。
+- 全部单句 WAV 完成后，Worker 自动把它们无损拼接成一条文章级 WAV，并记录每句的开始、
+  结束毫秒。全文朗读始终使用同一个音频源，单句播放只 seek 到对应时间，不再逐句换文件。
+- 连续音轨接口支持 HTTP Range，iPhone 可以按需读取和跳转，不必先下载整篇 WAV。
+- 句间停顿固定为 0 毫秒且不再提供设置入口。
 - 显示逐段中文翻译，支持隐藏翻译。
+- 自动生成并显示中文标题翻译；阅读页的“隐藏翻译”同时控制标题译文。
 - 上下文查词、音标、中文语境义、单词发音和生词本。
 - 保存阅读进度、阅读时长、打卡日期和连续天数。
 - 删除文章及其正文、翻译、音频、查词记录和学习进度。
@@ -37,7 +47,7 @@
 当前导入流程刻意压缩为一步：
 
 ```text
-选择文件 → 自动上传 → 自动识别 → 自动翻译 → 自动配音 → 自动打开阅读页
+选择文件 → 自动上传 → 自动识别 → 自动翻译 → 打开阅读页（配音在后台继续）
 ```
 
 以下旧需求已经从主要流程移除：
@@ -102,6 +112,9 @@ src/worker/
 src/shared/types.ts       前后端共享类型和文章状态
 migrations/0001_initial.sql
 migrations/0002_d1_object_store.sql
+migrations/0003_voice_revision.sql
+migrations/0004_remove_sentence_gap.sql
+migrations/0005_article_audio_track.sql
 wrangler.jsonc            Cloudflare 资源与模型配置
 ```
 
@@ -180,10 +193,19 @@ Cloudflare Secret：
 - 文本：`qwen3.5-plus`
 - OCR：`qwen3.5-ocr`
 - TTS：`qwen3-tts-flash`
-- 默认美式音色：`Cherry`
-- 默认英式音色映射：`Serena`
+- 默认美式音色：`Aiden`（百炼明确标注的 American English 男声）
+- 默认英式音色映射：`Neil`（清晰、专业新闻播报男声；百炼目前没有明确标注的英式母语男声）
+
+音色已于 2026-08-01 切换为男声，并将现有 75 句音频全部重新生成。`language_type` 固定为
+`English`，百炼官方说明指定单一语言通常比自动识别有更好的合成质量。
 
 文本和 OCR 通过百炼 OpenAI 兼容接口调用；TTS 使用百炼多模态生成接口，并下载返回的音频 URL。
+
+查词链路于 2026-08-02 优化：`qwen3.5-flash` 只生成简短的中文语境义和词形还原，
+同时并行调用免费的 Dictionary API 获取 IPA 与现成单词录音。结果不显示例句，也不再为每个新词
+串行调用 TTS、下载 WAV 和写入 D1。外部小型 MP3 由 Worker 代理并由浏览器缓存；没有录音或
+录音加载失败时，前端使用设备的英文系统语音兜底。欧路官方 OpenAPI 只开放生词本、笔记和
+语音评分等能力，没有返回词义/音标/发音的正式查词 API，因此未采用网页抓取方案。
 
 继续使用 `qwen3.5-plus` 的原因：
 
@@ -211,6 +233,7 @@ uploading → extracting → queued → translating → voicing → ready
 - 页面已有足够文字时，直接使用浏览器提取结果。
 - 无文字页面读取 D1 中的图片并调用 `qwen3.5-ocr`。
 - 每页调用文本模型清理版面。
+- 页面清理按最多 3 页并行执行，结果仍按原页顺序合并；17 页样例原先串行约需 7 分钟。
 - PDF 双栏内容会由客户端标记英文左栏和中文右栏，服务端提示词只保留英文正文。
 - 完成后直接预留预算并投递 translate，不进入人工校对。
 
@@ -228,6 +251,23 @@ uploading → extracting → queued → translating → voicing → ready
 - Queue 最大并发固定为 1，避免 `qwen3-tts-flash` 429 限流。
 - 临时失败在前三次内保持文章状态 `voicing`，不会立刻向用户显示失败。
 - 所有句子 `audio_status=ready` 后，文章变为 `ready` 并释放预算预留。
+- 文章进入 `voicing` 时前端即视为可阅读，进度页自动跳转阅读页；阅读页每 3 秒刷新一次
+  音频完成度，全部完成后停止轮询。配音不再阻塞正文和翻译的使用。
+- `POST /api/articles/:id/revoice` 可为已完成文章安全重配音：保留句子 ID、正文、翻译、
+  查词、生词和阅读进度，覆盖旧音频，并通过 `voice_revision` 单独记录新一轮用量。
+
+### 线上效率实测（2026-08-01）
+
+排除早期 Queue consumer 未注册造成的无效等待后，17 页样例旧流程的有效耗时约为：
+
+- 逐页清理约 7 分钟（当时仍为串行；现已改为最多 3 页并行）。
+- 翻译约 36 分钟；该任务累计尝试 9 次，是本次样例的主要异常耗时来源。
+- Cherry 女声配音 75 句约 74 秒，但发生 25 次额外尝试。
+- Aiden 男声重新配音 75 句约 5 分钟，全部成功。
+
+因此不要提高 TTS Queue 并发：现有单并发已经会遇到供应商节流，且配音不是整条流程的主要
+瓶颈。后续最有价值的观测是再导入 2–3 篇真实文章，确认三页并行后的提取耗时，并记录翻译
+重试的具体错误类型。
 
 任务 ID 形式：
 
@@ -312,6 +352,7 @@ uploading → extracting → queued → translating → voicing → ready
 - 兼容接口：`PUT /api/articles/:id/review`
 - 兼容接口：`POST /api/articles/:id/confirm`
 - `POST /api/articles/:id/retry`
+- `POST /api/articles/:id/revoice`
 
 音频、查词与生词：
 
@@ -363,7 +404,7 @@ npm test
 npm run build
 ```
 
-当前 Vitest 有 5 项测试，覆盖预算日期逻辑和连续打卡逻辑。尚缺 API、Queue、Playwright 和真实 WebKit 自动化测试。
+当前 Vitest 有 10 项测试，覆盖预算日期、连续打卡、连续音轨和免费词典结果解析。尚缺 API、Queue、Playwright 和真实 WebKit 自动化测试。
 
 数据库迁移：
 

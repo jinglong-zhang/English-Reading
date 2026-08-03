@@ -4,15 +4,16 @@ import type { ArticleDetail, ArticleSummary, Paragraph, Settings } from "../shar
 import type { AppBindings } from "./auth";
 import { authenticate } from "./auth";
 import { currentSpend, estimateArticleMicroUsd, reserveBudget, shanghaiDate } from "./budget";
-import { createSpeech, structuredResponse } from "./ai";
+import { structuredResponse } from "./ai";
+import { lookupFreeDictionary } from "./dictionary";
 import { computeStreak } from "./stats";
-import { deleteObjects, getObject, putObject } from "./objectStore";
+import { deleteObjects, getObject, getObjectRange, putObject } from "./objectStore";
 
 export const api = new Hono<AppBindings>();
 api.use("*", authenticate);
 
 const articleSelect = `
-  SELECT a.id,a.title,a.source,a.published_at AS publishedAt,a.status,a.page_count AS pageCount,
+  SELECT a.id,a.title,a.title_zh AS titleZh,a.source,a.published_at AS publishedAt,a.status,a.page_count AS pageCount,
     COALESCE(r.progress,0) AS progress,a.completed_at AS completedAt,a.created_at AS createdAt,
     a.error_message AS errorMessage
   FROM articles a
@@ -41,10 +42,10 @@ async function getArticleDetail(
     .first<ArticleSummary>();
   if (!article) return null;
   const metadata = await env.DB.prepare(
-    "SELECT original_filename AS originalFilename FROM articles WHERE id=?"
+    "SELECT original_filename AS originalFilename,audio_track_key AS audioTrackKey FROM articles WHERE id=?"
   )
     .bind(id)
-    .first<{ originalFilename: string | null }>();
+    .first<{ originalFilename: string | null; audioTrackKey: string | null }>();
   const paragraphs = await env.DB.prepare(
     "SELECT id,position,source_text AS sourceText,translation_zh AS translationZh FROM paragraphs WHERE article_id=? ORDER BY position"
   )
@@ -52,7 +53,8 @@ async function getArticleDetail(
     .all<Omit<Paragraph, "sentences">>();
   const sentences = await env.DB.prepare(
     `SELECT id,paragraph_id AS paragraphId,position,source_text AS sourceText,
-      CASE WHEN audio_status='ready' THEN 1 ELSE 0 END AS audioReady,duration_ms AS durationMs
+      CASE WHEN audio_status='ready' THEN 1 ELSE 0 END AS audioReady,duration_ms AS durationMs,
+      audio_start_ms AS audioStartMs,audio_end_ms AS audioEndMs
      FROM sentences WHERE article_id=? ORDER BY rowid`
   )
     .bind(id)
@@ -60,6 +62,7 @@ async function getArticleDetail(
   return {
     ...article,
     originalFilename: metadata?.originalFilename || null,
+    audioTrackReady: Boolean(metadata?.audioTrackKey),
     paragraphs: paragraphs.results.map((paragraph) => ({
       ...paragraph,
       sentences: sentences.results
@@ -90,7 +93,9 @@ api.get("/dashboard", async (c) => {
     .bind(email)
     .first<{ count: number }>();
   const activeArticle =
-    recent.results.find((article) => article.status === "ready" && !article.completedAt) || null;
+    recent.results.find(
+      (article) => (article.status === "ready" || article.status === "voicing") && !article.completedAt
+    ) || null;
   return c.json({
     today,
     streak,
@@ -328,16 +333,64 @@ api.post("/articles/:id/retry", async (c) => {
   return c.json({ queued: failed.results.length });
 });
 
+api.post("/articles/:id/revoice", async (c) => {
+  const email = c.get("userEmail");
+  const article = await ownedArticle(c.env, email, c.req.param("id"));
+  if (!article) return c.json({ error: "文章不存在" }, 404);
+  if (article.status !== "ready") return c.json({ error: "只能重新生成已完成文章的音频" }, 409);
+
+  const sentences = await c.env.DB.prepare(
+    "SELECT id,audio_r2_key AS audioKey FROM sentences WHERE article_id=? ORDER BY created_at"
+  )
+    .bind(article.id)
+    .all<{ id: string; audioKey: string | null }>();
+  if (!sentences.results.length) return c.json({ error: "文章没有可配音的句子" }, 409);
+
+  await deleteObjects(
+    c.env,
+    [article.audio_track_key, ...sentences.results.map((sentence) => sentence.audioKey)].filter(
+      (key): key is string => Boolean(key)
+    )
+  );
+  await c.env.DB.batch([
+    c.env.DB.prepare(
+      `UPDATE sentences SET audio_r2_key=NULL,audio_status='pending',voice_revision=voice_revision+1,
+       audio_start_ms=NULL,audio_end_ms=NULL,duration_ms=NULL WHERE article_id=?`
+    ).bind(article.id),
+    c.env.DB.prepare(
+      "UPDATE jobs SET status='queued',attempts=0,error_message=NULL,updated_at=CURRENT_TIMESTAMP WHERE article_id=? AND step='voice'"
+    ).bind(article.id),
+    c.env.DB.prepare(
+      `UPDATE articles SET status='voicing',audio_track_key=NULL,error_message=NULL,
+       updated_at=CURRENT_TIMESTAMP WHERE id=?`
+    ).bind(article.id)
+  ]);
+  for (let index = 0; index < sentences.results.length; index += 100) {
+    await c.env.PROCESSING_QUEUE.sendBatch(
+      sentences.results.slice(index, index + 100).map((sentence) => ({
+        body: {
+          step: "voice" as const,
+          articleId: article.id,
+          ownerEmail: email,
+          sentenceId: sentence.id
+        }
+      }))
+    );
+  }
+  return c.json({ queued: sentences.results.length });
+});
+
 api.delete("/articles/:id", async (c) => {
   const email = c.get("userEmail");
   const article = await ownedArticle(c.env, email, c.req.param("id"));
   if (!article) return c.json({ error: "文章不存在" }, 404);
   const objects = await c.env.DB.prepare(
     `SELECT original_r2_key AS key FROM articles WHERE id=?
+     UNION ALL SELECT audio_track_key AS key FROM articles WHERE id=?
      UNION ALL SELECT r2_key AS key FROM pages WHERE article_id=?
      UNION ALL SELECT audio_r2_key AS key FROM sentences WHERE article_id=?`
   )
-    .bind(article.id, article.id, article.id)
+    .bind(article.id, article.id, article.id, article.id)
     .all<{ key: string | null }>();
   const keys = [...new Set(objects.results.map((row) => row.key).filter(Boolean) as string[])];
   await deleteObjects(c.env, keys);
@@ -422,6 +475,54 @@ api.get("/audio/:sentenceId", async (c) => {
     : c.json({ error: "音频不存在" }, 404);
 });
 
+api.get("/audio-track/:articleId", async (c) => {
+  const article = await ownedArticle(c.env, c.get("userEmail"), c.req.param("articleId"));
+  if (!article?.audio_track_key) return c.json({ error: "连续音轨尚未生成" }, 404);
+  const rangeHeader = c.req.header("Range");
+  if (!rangeHeader) {
+    const object = await getObject(c.env, article.audio_track_key);
+    if (!object) return c.json({ error: "连续音轨不存在" }, 404);
+    return new Response(object.body, {
+      headers: {
+        "Accept-Ranges": "bytes",
+        "Cache-Control": "private, max-age=86400",
+        "Content-Length": String(object.size),
+        "Content-Type": object.contentType || "audio/wav"
+      }
+    });
+  }
+  const match = /^bytes=(\d*)-(\d*)$/.exec(rangeHeader.trim());
+  if (!match) return new Response(null, { status: 416 });
+  const metadata = await c.env.DB.prepare(
+    "SELECT size_bytes AS size FROM file_objects WHERE object_key=?"
+  )
+    .bind(article.audio_track_key)
+    .first<{ size: number }>();
+  if (!metadata?.size) return c.json({ error: "连续音轨不存在" }, 404);
+  let start = match[1] ? Number(match[1]) : Math.max(0, metadata.size - Number(match[2] || 0));
+  let end = match[2] && match[1] ? Number(match[2]) : metadata.size - 1;
+  if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || start >= metadata.size || end < start) {
+    return new Response(null, {
+      status: 416,
+      headers: { "Content-Range": `bytes */${metadata.size}` }
+    });
+  }
+  const object = await getObjectRange(c.env, article.audio_track_key, start, end);
+  if (!object) return c.json({ error: "连续音轨不存在" }, 404);
+  start = object.start;
+  end = object.end;
+  return new Response(object.body, {
+    status: 206,
+    headers: {
+      "Accept-Ranges": "bytes",
+      "Cache-Control": "private, max-age=86400",
+      "Content-Length": String(end - start + 1),
+      "Content-Range": `bytes ${start}-${end}/${object.size}`,
+      "Content-Type": object.contentType || "audio/wav"
+    }
+  });
+});
+
 const lookupSchema = {
   type: "object",
   additionalProperties: false,
@@ -445,34 +546,41 @@ api.post("/lookup", async (c) => {
     const normalized = input.surface.toLowerCase().replace(/[^a-z'-]/g, "");
     const cacheKey = `${normalized}:${input.sentence.toLowerCase()}`;
     const cache = await c.env.DB.prepare(
-      `SELECT surface,lemma,ipa,meaning_zh AS meaningZh,sentence,
-        CASE WHEN audio_r2_key IS NOT NULL THEN 1 ELSE 0 END AS hasAudio
+      `SELECT surface,lemma,ipa,meaning_zh AS meaningZh,sentence,audio_r2_key AS audioKey
        FROM lookup_cache WHERE owner_email=? AND cache_key=?`
     )
       .bind(email, cacheKey)
       .first<any>();
     if (cache) {
-      return c.json({ ...cache, audioUrl: `/api/lookup/audio/${encodeURIComponent(cacheKey)}` });
+      const audioUrl = cache.audioKey ? `/api/lookup/audio/${encodeURIComponent(cacheKey)}` : null;
+      const { audioKey: _audioKey, ...result } = cache;
+      return c.json({ ...result, audioUrl });
     }
     const settings = await c.env.DB.prepare(
-      "SELECT voice,monthly_budget_micro_usd AS budget FROM settings WHERE owner_email=?"
+      "SELECT accent,monthly_budget_micro_usd AS budget FROM settings WHERE owner_email=?"
     )
       .bind(email)
-      .first<{ voice: "nova" | "fable"; budget: number }>();
+      .first<{ accent: "en-US" | "en-GB"; budget: number }>();
     if ((await currentSpend(c.env, email)) + 50_000 > Number(settings?.budget || 5_000_000)) {
       throw new Error("本月 AI 预算不足，暂时不能查询新单词");
     }
-    const result = await structuredResponse<{ lemma: string; ipa: string; meaningZh: string }>(
-      c.env,
-      {
+    const dictionaryPromise = lookupFreeDictionary(normalized, settings?.accent || "en-US");
+    const [result, initialDictionary] = await Promise.all([
+      structuredResponse<{ lemma: string; ipa: string; meaningZh: string }>(c.env, {
         prompt: `For the selected English word, return its dictionary lemma, IPA, and a concise Simplified Chinese meaning specifically in this sentence. No examples or commentary.\nWORD: ${input.surface}\nSENTENCE: ${input.sentence}`,
         schemaName: "word_lookup",
-        schema: lookupSchema
-      }
-    );
-    const audio = await createSpeech(c.env, result.data.lemma, settings?.voice || "nova");
-    const key = `lookup/${email}/${crypto.randomUUID()}.${audio.extension}`;
-    await putObject(c.env, key, audio.bytes, audio.contentType);
+        schema: lookupSchema,
+        model: "qwen3.5-flash"
+      }),
+      dictionaryPromise
+    ]);
+    const lemma = result.data.lemma.trim() || normalized;
+    const dictionary =
+      initialDictionary?.ipa || initialDictionary?.audioUrl || lemma === normalized
+        ? initialDictionary
+        : await lookupFreeDictionary(lemma, settings?.accent || "en-US");
+    const ipa = dictionary?.ipa || result.data.ipa;
+    const audioUrl = dictionary?.audioUrl || null;
     const id = crypto.randomUUID();
     await c.env.DB.batch([
       c.env.DB.prepare(
@@ -487,7 +595,7 @@ api.post("/lookup", async (c) => {
         result.data.ipa,
         result.data.meaningZh,
         input.sentence,
-        key
+        audioUrl
       ),
       c.env.DB.prepare(
         `INSERT OR IGNORE INTO usage_ledger(id,owner_email,kind,amount_micro_usd,input_units,output_units,idempotency_key)
@@ -495,7 +603,7 @@ api.post("/lookup", async (c) => {
       ).bind(
         crypto.randomUUID(),
         email,
-        result.inputTokens + result.outputTokens * 6 + audio.characters * 12,
+        result.inputTokens + result.outputTokens * 6,
         result.inputTokens,
         result.outputTokens,
         `lookup:${id}`
@@ -503,9 +611,11 @@ api.post("/lookup", async (c) => {
     ]);
     return c.json({
       surface: input.surface,
-      ...result.data,
+      lemma,
+      ipa,
+      meaningZh: result.data.meaningZh,
       sentence: input.sentence,
-      audioUrl: `/api/lookup/audio/${encodeURIComponent(cacheKey)}`
+      audioUrl: audioUrl ? `/api/lookup/audio/${encodeURIComponent(cacheKey)}` : null
     });
   } catch (error) {
     return jsonError(c, error);
@@ -519,6 +629,20 @@ api.get("/lookup/audio/:key", async (c) => {
     .bind(c.get("userEmail"), decodeURIComponent(c.req.param("key")))
     .first<{ key: string }>();
   if (!row?.key) return c.json({ error: "发音不存在" }, 404);
+  if (row.key.startsWith("https://")) {
+    const upstreamUrl = new URL(row.key);
+    if (!new Set(["ssl.gstatic.com", "api.dictionaryapi.dev"]).has(upstreamUrl.hostname)) {
+      return c.json({ error: "发音来源无效" }, 400);
+    }
+    const upstream = await fetch(upstreamUrl, { redirect: "follow" });
+    if (!upstream.ok || !upstream.body) return c.json({ error: "发音暂时不可用" }, 502);
+    return new Response(upstream.body, {
+      headers: {
+        "Cache-Control": "private, max-age=604800",
+        "Content-Type": upstream.headers.get("Content-Type") || "audio/mpeg"
+      }
+    });
+  }
   const object = await getObject(c.env, row.key);
   return object
     ? new Response(object.body, {
@@ -697,13 +821,13 @@ api.patch("/settings", async (c) => {
         input.accent,
         voice,
         input.playbackRate,
-        input.sentenceGapMs,
+        0,
         input.translationVisible ? 1 : 0,
         input.monthlyBudgetMicroUsd,
         c.get("userEmail")
       )
       .run();
-    return c.json({ ...input, voice });
+    return c.json({ ...input, voice, sentenceGapMs: 0 });
   } catch (error) {
     return jsonError(c, error);
   }

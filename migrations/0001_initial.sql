@@ -11,7 +11,7 @@ CREATE TABLE IF NOT EXISTS settings (
   accent TEXT NOT NULL DEFAULT 'en-US' CHECK (accent IN ('en-US', 'en-GB')),
   voice TEXT NOT NULL DEFAULT 'nova',
   playback_rate REAL NOT NULL DEFAULT 1,
-  sentence_gap_ms INTEGER NOT NULL DEFAULT 1000,
+  sentence_gap_ms INTEGER NOT NULL DEFAULT 0,
   translation_visible INTEGER NOT NULL DEFAULT 1,
   monthly_budget_micro_usd INTEGER NOT NULL DEFAULT 5000000,
   updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
@@ -21,6 +21,7 @@ CREATE TABLE IF NOT EXISTS articles (
   id TEXT PRIMARY KEY,
   owner_email TEXT NOT NULL REFERENCES users(email) ON DELETE CASCADE,
   title TEXT NOT NULL DEFAULT '未命名外刊',
+  title_zh TEXT,
   source TEXT,
   published_at TEXT,
   original_filename TEXT,

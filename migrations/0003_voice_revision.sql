@@ -1,0 +1,1 @@
+ALTER TABLE sentences ADD COLUMN voice_revision INTEGER NOT NULL DEFAULT 0;

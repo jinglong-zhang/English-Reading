@@ -32,9 +32,9 @@ const labels: Record<string, { eyebrow: string; title: string; detail: string }>
     detail: "长文章会分批翻译，缺失段落会自动补齐。"
   },
   voicing: {
-    eyebrow: "GENERATING AUDIO",
-    title: "正在生成逐句音频",
-    detail: "完成后会自动打开阅读页面。"
+    eyebrow: "READY TO READ",
+    title: "双语文章已经完成",
+    detail: "正在打开阅读页面，逐句音频会在后台继续生成。"
   }
 };
 
@@ -49,7 +49,9 @@ export default function ReviewPage() {
       const detail = await api<ArticleDetail>(`/articles/${id}`);
       setArticle(detail);
       setError("");
-      if (detail.status === "ready") navigate(`/read/${id}`, { replace: true });
+      if (detail.status === "voicing" || detail.status === "ready") {
+        navigate(`/read/${id}`, { replace: true });
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     }

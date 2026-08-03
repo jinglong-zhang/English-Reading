@@ -7,6 +7,8 @@ import {
   Eye,
   EyeOff,
   Gauge,
+  HeadphoneOff,
+  Headphones,
   LoaderCircle,
   Pause,
   Play,
@@ -36,13 +38,26 @@ export default function ReaderPage() {
   const [openTranslations, setOpenTranslations] = useState<Set<string>>(new Set());
   const [currentIndex, setCurrentIndex] = useState(-1);
   const [playing, setPlaying] = useState(false);
+  const [loadingIndex, setLoadingIndex] = useState<number | null>(null);
   const [repeat, setRepeat] = useState(false);
+  const [narrationControlsVisible, setNarrationControlsVisible] = useState(() => {
+    try {
+      return window.localStorage.getItem("daily-margin-narration-controls") !== "hidden";
+    } catch {
+      return true;
+    }
+  });
   const [selected, setSelected] = useState<SelectedWord | null>(null);
   const [lookup, setLookup] = useState<LookupResult | null>(null);
   const [lookupBusy, setLookupBusy] = useState(false);
   const [saved, setSaved] = useState(false);
   const [error, setError] = useState("");
   const audioRef = useRef<HTMLAudioElement>(null);
+  const pronunciationAudioRef = useRef<HTMLAudioElement | null>(null);
+  const pronunciationRequestRef = useRef(0);
+  const playRequestRef = useRef(0);
+  const playModeRef = useRef<"continuous" | "single">("continuous");
+  const singleSentenceRef = useRef<number | null>(null);
   const sentenceRefs = useRef(new Map<string, HTMLElement>());
 
   const sentences = useMemo(
@@ -50,26 +65,45 @@ export default function ReaderPage() {
     [article]
   );
 
-  const load = useCallback(async () => {
+  const stopPronunciation = useCallback(() => {
+    pronunciationRequestRef.current += 1;
+    const audio = pronunciationAudioRef.current;
+    pronunciationAudioRef.current = null;
+    if (audio) {
+      audio.pause();
+      audio.removeAttribute("src");
+      audio.load();
+    }
+    window.speechSynthesis.cancel();
+  }, []);
+
+  useEffect(() => stopPronunciation, [stopPronunciation]);
+
+  const loadArticle = useCallback(async () => {
     try {
-      const [detail, preferences] = await Promise.all([
-        api<ArticleDetail>(`/articles/${id}`),
-        api<Settings>("/settings")
-      ]);
+      const detail = await api<ArticleDetail>(`/articles/${id}`);
       setArticle(detail);
-      setSettings(preferences);
-      setTranslationVisible(preferences.translationVisible);
-      if (detail.status !== "ready") {
-        window.setTimeout(load, 3500);
-      }
+      setError("");
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     }
   }, [id]);
 
   useEffect(() => {
-    load();
-  }, [load]);
+    void loadArticle();
+    void api<Settings>("/settings")
+      .then((preferences) => {
+        setSettings(preferences);
+        setTranslationVisible(preferences.translationVisible);
+      })
+      .catch((err) => setError(err instanceof Error ? err.message : String(err)));
+  }, [loadArticle]);
+
+  useEffect(() => {
+    if (!article || article.status === "ready" || article.status === "failed") return;
+    const timer = window.setInterval(() => void loadArticle(), 3000);
+    return () => window.clearInterval(timer);
+  }, [article, loadArticle]);
 
   const saveProgress = useCallback(
     (secondsDelta: number) => {
@@ -93,16 +127,35 @@ export default function ReaderPage() {
     return () => window.clearInterval(timer);
   }, [saveProgress]);
 
-  function playAt(index: number) {
+  function playAt(index: number, mode: "continuous" | "single" = "single") {
     const sentence = sentences[index];
-    if (!sentence?.audioReady || !audioRef.current) return;
+    if (
+      !article?.audioTrackReady ||
+      sentence?.audioStartMs == null ||
+      sentence.audioEndMs == null ||
+      !audioRef.current
+    ) return;
+    const requestId = ++playRequestRef.current;
+    const audio = audioRef.current;
+    setError("");
+    setLoadingIndex(index);
     setCurrentIndex(index);
-    setPlaying(true);
-    audioRef.current.src = `/api/audio/${sentence.id}`;
-    audioRef.current.playbackRate = settings?.playbackRate || 1;
-    void audioRef.current.play().catch(() => {
+    playModeRef.current = mode;
+    singleSentenceRef.current = mode === "single" ? index : null;
+    audio.playbackRate = settings?.playbackRate || 1;
+    const seek = () => {
+      if (playRequestRef.current === requestId) audio.currentTime = sentence.audioStartMs! / 1000;
+    };
+    if (audio.readyState >= 1) seek();
+    else audio.addEventListener("loadedmetadata", seek, { once: true });
+    void audio.play().then(() => {
+      if (playRequestRef.current !== requestId) return;
+      setLoadingIndex(null);
+    }).catch((playError: DOMException) => {
+      if (playRequestRef.current !== requestId || playError.name === "AbortError") return;
+      setLoadingIndex(null);
       setPlaying(false);
-      setError("iPhone 需要先点一次播放按钮才能开始音频");
+      setError("音频暂时没有开始播放，请再点一次这句话的播放按钮");
     });
     window.setTimeout(
       () => sentenceRefs.current.get(sentence.id)?.scrollIntoView({ behavior: "smooth", block: "center" }),
@@ -110,17 +163,43 @@ export default function ReaderPage() {
     );
   }
 
-  function onEnded() {
-    if (repeat) return playAt(currentIndex);
-    const next = currentIndex + 1;
-    if (next >= sentences.length) {
-      setPlaying(false);
+  function onTimeUpdate() {
+    const audio = audioRef.current;
+    if (!audio) return;
+    const timeMs = audio.currentTime * 1000;
+    const singleIndex = singleSentenceRef.current;
+    if (playModeRef.current === "single" && singleIndex != null) {
+      const sentence = sentences[singleIndex];
+      if (sentence?.audioEndMs != null && timeMs >= sentence.audioEndMs - 30) {
+        if (repeat && sentence.audioStartMs != null) {
+          audio.currentTime = sentence.audioStartMs / 1000;
+          void audio.play();
+        } else {
+          audio.pause();
+          setPlaying(false);
+        }
+      }
       return;
     }
-    window.setTimeout(() => playAt(next), settings?.sentenceGapMs || 0);
+    const index = sentences.findIndex(
+      (sentence) =>
+        sentence.audioStartMs != null &&
+        sentence.audioEndMs != null &&
+        timeMs >= sentence.audioStartMs &&
+        timeMs < sentence.audioEndMs
+    );
+    if (index >= 0 && index !== currentIndex) {
+      setCurrentIndex(index);
+      const sentence = sentences[index];
+      window.setTimeout(
+        () => sentenceRefs.current.get(sentence.id)?.scrollIntoView({ behavior: "smooth", block: "center" }),
+        80
+      );
+    }
   }
 
   async function selectWord(surface: string, sentence: Sentence) {
+    stopPronunciation();
     setSelected({ surface, sentence });
     setLookup(null);
     setSaved(false);
@@ -156,6 +235,46 @@ export default function ReaderPage() {
     }
   }
 
+  function pronounceLookup() {
+    if (!lookup) return;
+    stopPronunciation();
+    const requestId = pronunciationRequestRef.current;
+    let fallbackStarted = false;
+    const speakWithDeviceVoice = () => {
+      if (fallbackStarted || requestId !== pronunciationRequestRef.current) return;
+      fallbackStarted = true;
+      const audio = pronunciationAudioRef.current;
+      pronunciationAudioRef.current = null;
+      if (audio) audio.pause();
+      window.speechSynthesis.cancel();
+      const utterance = new SpeechSynthesisUtterance(lookup.lemma);
+      utterance.lang = settings?.accent || "en-US";
+      utterance.rate = 0.9;
+      window.setTimeout(() => {
+        if (requestId === pronunciationRequestRef.current) {
+          window.speechSynthesis.speak(utterance);
+        }
+      }, 40);
+    };
+    if (lookup.audioUrl) {
+      const audio = new Audio(lookup.audioUrl);
+      pronunciationAudioRef.current = audio;
+      audio.preload = "auto";
+      audio.playbackRate = 1;
+      audio.addEventListener("error", speakWithDeviceVoice, { once: true });
+      audio.addEventListener(
+        "ended",
+        () => {
+          if (pronunciationAudioRef.current === audio) pronunciationAudioRef.current = null;
+        },
+        { once: true }
+      );
+      void audio.play().catch(speakWithDeviceVoice);
+      return;
+    }
+    speakWithDeviceVoice();
+  }
+
   async function complete() {
     try {
       await api(`/checkins/${id}`, { method: "POST", body: "{}" });
@@ -166,9 +285,27 @@ export default function ReaderPage() {
     }
   }
 
+  function toggleNarrationControls() {
+    const next = !narrationControlsVisible;
+    if (!next) {
+      audioRef.current?.pause();
+      setLoadingIndex(null);
+    }
+    setNarrationControlsVisible(next);
+    try {
+      window.localStorage.setItem("daily-margin-narration-controls", next ? "visible" : "hidden");
+    } catch {
+      // The control still works when private browsing blocks device storage.
+    }
+  }
+
   if (!article && !error) return <Loading label="正在排版文章…" />;
   if (!article) return <Notice tone="error">{error}</Notice>;
-  if (article.status !== "ready") {
+  const readable = article.status === "voicing" || article.status === "ready";
+  const audioReadyCount = sentences.filter((sentence) => sentence.audioReady).length;
+  const hasPlayableAudio = article.audioTrackReady;
+
+  if (!readable) {
     return (
       <div className="processing-screen">
         <button className="icon-button top-back" onClick={() => navigate("/library")}>
@@ -179,8 +316,8 @@ export default function ReaderPage() {
           <LoaderCircle className="spin" size={27} />
         </div>
         <div className="eyebrow">BACKGROUND PROCESSING</div>
-        <h1>{article.status === "voicing" ? "正在生成逐句音频" : "正在准备双语文章"}</h1>
-        <p>处理会在后台继续。完成后，文章会自动变为可阅读状态。</p>
+        <h1>正在准备双语文章</h1>
+        <p>正文和翻译完成后会自动打开阅读页面，配音不再阻塞阅读。</p>
         <StatusPill status={article.status} />
         {article.errorMessage && <Notice tone="error">{article.errorMessage}</Notice>}
       </div>
@@ -188,7 +325,7 @@ export default function ReaderPage() {
   }
 
   return (
-    <div className="reader-layout">
+    <div className={`reader-layout ${narrationControlsVisible ? "" : "narration-hidden"}`}>
       <header className="reader-topbar sticky">
         <button className="icon-button" onClick={() => navigate("/library")} aria-label="返回文章库">
           <ArrowLeft size={21} />
@@ -197,19 +334,50 @@ export default function ReaderPage() {
           <span>{article.source || "外刊精读"}</span>
           <strong>{article.title}</strong>
         </div>
-        <a className="icon-button" href={`/api/articles/${id}/source`} target="_blank" rel="noreferrer">
-          <ExternalLink size={19} />
-        </a>
+        <div className="reader-actions">
+          <button
+            className={`icon-button ${narrationControlsVisible ? "active" : ""}`}
+            onClick={toggleNarrationControls}
+            aria-label={narrationControlsVisible ? "隐藏全文播放器" : "显示全文播放器"}
+            aria-pressed={narrationControlsVisible}
+            title={narrationControlsVisible ? "隐藏全文播放器" : "显示全文播放器"}
+          >
+            {narrationControlsVisible ? <HeadphoneOff size={19} /> : <Headphones size={19} />}
+          </button>
+          <a
+            className="icon-button"
+            href={`/api/articles/${id}/source`}
+            target="_blank"
+            rel="noreferrer"
+            aria-label="打开原文"
+          >
+            <ExternalLink size={19} />
+          </a>
+        </div>
       </header>
       {error && (
         <div className="reader-notice">
           <Notice tone="error">{error}</Notice>
         </div>
       )}
+      {article.status === "voicing" && (
+        <div className="audio-generation-banner">
+          <LoaderCircle className="spin" size={18} />
+          <div>
+            <strong>文章已可阅读，男声音频正在后台生成</strong>
+            <span>
+              已完成 {audioReadyCount}/{sentences.length} 句，无需停留在本页等待
+            </span>
+          </div>
+        </div>
+      )}
       <article className="reading-paper">
         <header className="article-header">
           <div className="eyebrow">{article.source || "TODAY'S READING"}</div>
           <h1>{article.title}</h1>
+          {translationVisible && article.titleZh && (
+            <p className="article-title-translation">{article.titleZh}</p>
+          )}
           <div className="article-byline">
             <span>{article.pageCount} 页</span>
             <i />
@@ -238,6 +406,32 @@ export default function ReaderPage() {
                         className={`sentence ${index === currentIndex ? "speaking" : ""}`}
                         onDoubleClick={() => playAt(index)}
                       >
+                        <button
+                          className={`sentence-play ${index === currentIndex && playing ? "active" : ""}`}
+                          onClick={(event) => {
+                            event.stopPropagation();
+                            playAt(index, "single");
+                          }}
+                          disabled={
+                            !article.audioTrackReady ||
+                            sentence.audioStartMs == null ||
+                            sentence.audioEndMs == null
+                          }
+                          aria-label={
+                            article.audioTrackReady
+                              ? `播放第 ${index + 1} 句`
+                              : `第 ${index + 1} 句音轨生成中`
+                          }
+                          title={article.audioTrackReady ? "播放这一句" : "连续音轨生成中"}
+                        >
+                          {loadingIndex === index ? (
+                            <LoaderCircle className="spin" size={13} />
+                          ) : article.audioTrackReady ? (
+                            <Volume2 size={14} />
+                          ) : (
+                            <LoaderCircle className="spin" size={13} />
+                          )}
+                        </button>
                         {tokenize(sentence.sourceText).map((token, tokenIndex) =>
                           /^[A-Za-z]/.test(token) ? (
                             <button
@@ -282,53 +476,87 @@ export default function ReaderPage() {
         </footer>
       </article>
 
-      <div className="audio-dock">
-        <audio
-          ref={audioRef}
-          onEnded={onEnded}
-          onPause={() => setPlaying(false)}
-          onPlay={() => setPlaying(true)}
-        />
-        <button
-          className="dock-play"
-          onClick={() => {
-            if (playing) audioRef.current?.pause();
-            else playAt(currentIndex >= 0 ? currentIndex : 0);
-          }}
-          aria-label={playing ? "暂停" : "播放"}
-        >
-          {playing ? <Pause fill="currentColor" /> : <Play fill="currentColor" />}
-        </button>
-        <div className="dock-copy">
-          <strong>{currentIndex >= 0 ? `第 ${currentIndex + 1} 句` : "全文跟读"}</strong>
-          <span>
-            {currentIndex >= 0
-              ? sentences[currentIndex]?.sourceText.slice(0, 55)
-              : "点按播放，逐句高亮并自动滚动"}
-          </span>
+      <audio
+        ref={audioRef}
+        src={article.audioTrackReady ? `/api/audio-track/${id}` : undefined}
+        preload="auto"
+        onEnded={() => setPlaying(false)}
+        onTimeUpdate={onTimeUpdate}
+        onWaiting={() => currentIndex >= 0 && setLoadingIndex(currentIndex)}
+        onPause={() => setPlaying(false)}
+        onPlaying={() => {
+          setLoadingIndex(null);
+          setPlaying(true);
+        }}
+        onError={() => {
+          setLoadingIndex(null);
+          setPlaying(false);
+        }}
+      />
+      {narrationControlsVisible && (
+        <div className="audio-dock">
+          <button
+            className="dock-play"
+            onClick={() => {
+              if (playing) audioRef.current?.pause();
+              else playAt(currentIndex >= 0 ? currentIndex : 0, "continuous");
+            }}
+            disabled={!article.audioTrackReady}
+            aria-label={playing ? "暂停" : "播放"}
+          >
+            {loadingIndex !== null ? (
+              <LoaderCircle className="spin" />
+            ) : playing ? (
+              <Pause fill="currentColor" />
+            ) : (
+              <Play fill="currentColor" />
+            )}
+          </button>
+          <div className="dock-copy">
+            <strong>{currentIndex >= 0 ? `第 ${currentIndex + 1} 句` : "全文跟读"}</strong>
+            <span>
+              {currentIndex >= 0
+                ? sentences[currentIndex]?.sourceText.slice(0, 55)
+                : hasPlayableAudio
+                  ? "点按播放，逐句高亮并自动滚动"
+                  : "男声音频正在后台生成，可先阅读正文"}
+            </span>
+          </div>
+          <button className={repeat ? "active" : ""} onClick={() => setRepeat((value) => !value)}>
+            <Repeat2 size={19} />
+          </button>
+          <button
+            onClick={() => {
+              if (!settings) return;
+              const rates = [0.75, 1, 1.25, 1.5] as const;
+              const next = rates[(rates.indexOf(settings.playbackRate) + 1) % rates.length];
+              setSettings({ ...settings, playbackRate: next });
+              if (audioRef.current) audioRef.current.playbackRate = next;
+            }}
+          >
+            <Gauge size={18} />
+            <small>{settings?.playbackRate || 1}×</small>
+          </button>
         </div>
-        <button className={repeat ? "active" : ""} onClick={() => setRepeat((value) => !value)}>
-          <Repeat2 size={19} />
-        </button>
-        <button
-          onClick={() => {
-            if (!settings) return;
-            const rates = [0.75, 1, 1.25, 1.5] as const;
-            const next = rates[(rates.indexOf(settings.playbackRate) + 1) % rates.length];
-            setSettings({ ...settings, playbackRate: next });
-            if (audioRef.current) audioRef.current.playbackRate = next;
-          }}
-        >
-          <Gauge size={18} />
-          <small>{settings?.playbackRate || 1}×</small>
-        </button>
-      </div>
+      )}
 
       {selected && (
-        <div className="sheet-backdrop" onClick={() => setSelected(null)}>
+        <div
+          className="sheet-backdrop"
+          onClick={() => {
+            stopPronunciation();
+            setSelected(null);
+          }}
+        >
           <aside className="lookup-sheet" onClick={(event) => event.stopPropagation()}>
             <div className="sheet-handle" />
-            <button className="sheet-close" onClick={() => setSelected(null)}>
+            <button
+              className="sheet-close"
+              onClick={() => {
+                stopPronunciation();
+                setSelected(null);
+              }}
+            >
               <X size={20} />
             </button>
             {lookupBusy ? (
@@ -343,10 +571,8 @@ export default function ReaderPage() {
                   </div>
                   <button
                     className="pronounce"
-                    onClick={() => {
-                      const audio = new Audio(lookup.audioUrl);
-                      void audio.play();
-                    }}
+                    onClick={pronounceLookup}
+                    aria-label={`播放 ${lookup.lemma} 的发音`}
                   >
                     <Volume2 size={21} />
                   </button>
@@ -355,7 +581,6 @@ export default function ReaderPage() {
                   <span>本句释义</span>
                   <strong>{lookup.meaningZh}</strong>
                 </div>
-                <blockquote>{lookup.sentence}</blockquote>
                 <button className="button primary wide" onClick={saveWord} disabled={saved}>
                   {saved ? <Check size={18} /> : <BookmarkPlus size={18} />}
                   {saved ? "已加入生词本" : "加入生词本"}
