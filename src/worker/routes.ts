@@ -63,6 +63,7 @@ async function getArticleDetail(
     ...article,
     originalFilename: metadata?.originalFilename || null,
     audioTrackReady: Boolean(metadata?.audioTrackKey),
+    audioRevision: metadata?.audioTrackKey?.split("/").pop() || null,
     paragraphs: paragraphs.results.map((paragraph) => ({
       ...paragraph,
       sentences: sentences.results
@@ -340,44 +341,34 @@ api.post("/articles/:id/revoice", async (c) => {
   if (article.status !== "ready") return c.json({ error: "只能重新生成已完成文章的音频" }, 409);
 
   const sentences = await c.env.DB.prepare(
-    "SELECT id,audio_r2_key AS audioKey FROM sentences WHERE article_id=? ORDER BY created_at"
+    "SELECT id FROM sentences WHERE article_id=? ORDER BY created_at"
   )
     .bind(article.id)
-    .all<{ id: string; audioKey: string | null }>();
+    .all<{ id: string }>();
   if (!sentences.results.length) return c.json({ error: "文章没有可配音的句子" }, 409);
 
-  await deleteObjects(
-    c.env,
-    [article.audio_track_key, ...sentences.results.map((sentence) => sentence.audioKey)].filter(
-      (key): key is string => Boolean(key)
-    )
-  );
   await c.env.DB.batch([
     c.env.DB.prepare(
-      `UPDATE sentences SET audio_r2_key=NULL,audio_status='pending',voice_revision=voice_revision+1,
-       audio_start_ms=NULL,audio_end_ms=NULL,duration_ms=NULL WHERE article_id=?`
+      `UPDATE sentences SET audio_status='pending',voice_revision=voice_revision+1
+       WHERE article_id=?`
     ).bind(article.id),
     c.env.DB.prepare(
-      "UPDATE jobs SET status='queued',attempts=0,error_message=NULL,updated_at=CURRENT_TIMESTAMP WHERE article_id=? AND step='voice'"
-    ).bind(article.id),
+      `INSERT INTO jobs(id,article_id,step,item_id,status,attempts,error_message,updated_at)
+       VALUES (?,?,'voice','','queued',0,NULL,CURRENT_TIMESTAMP)
+       ON CONFLICT(id) DO UPDATE SET status='queued',attempts=0,error_message=NULL,
+       updated_at=CURRENT_TIMESTAMP`
+    ).bind(`${article.id}:voice:`, article.id),
     c.env.DB.prepare(
-      `UPDATE articles SET status='voicing',audio_track_key=NULL,error_message=NULL,
+      `UPDATE articles SET status='voicing',error_message=NULL,
        updated_at=CURRENT_TIMESTAMP WHERE id=?`
     ).bind(article.id)
   ]);
-  for (let index = 0; index < sentences.results.length; index += 100) {
-    await c.env.PROCESSING_QUEUE.sendBatch(
-      sentences.results.slice(index, index + 100).map((sentence) => ({
-        body: {
-          step: "voice" as const,
-          articleId: article.id,
-          ownerEmail: email,
-          sentenceId: sentence.id
-        }
-      }))
-    );
-  }
-  return c.json({ queued: sentences.results.length });
+  await c.env.PROCESSING_QUEUE.send({
+    step: "voice",
+    articleId: article.id,
+    ownerEmail: email
+  });
+  return c.json({ queued: 1 });
 });
 
 api.delete("/articles/:id", async (c) => {

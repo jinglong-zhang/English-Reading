@@ -55,6 +55,7 @@ export interface Paragraph {
 export interface ArticleDetail extends ArticleSummary {
   originalFilename: string | null;
   audioTrackReady: boolean;
+  audioRevision: string | null;
   paragraphs: Paragraph[];
 }
 
