@@ -81,6 +81,28 @@ export default function ReaderPage() {
 
   useEffect(() => stopPronunciation, [stopPronunciation]);
 
+  useEffect(() => {
+    if (!selected || !lookup || lookup.audioUrl || settings?.accent !== "en-US") return;
+    let cancelled = false;
+    const refreshAudio = () => {
+      void api<LookupResult>("/lookup", {
+        method: "POST",
+        body: JSON.stringify({ surface: selected.surface, sentence: selected.sentence.sourceText })
+      })
+        .then((refreshed) => {
+          if (!cancelled && refreshed.audioUrl) {
+            setLookup((current) => (current ? { ...current, audioUrl: refreshed.audioUrl } : current));
+          }
+        })
+        .catch(() => undefined);
+    };
+    const timers = [4000, 15000].map((delay) => window.setTimeout(refreshAudio, delay));
+    return () => {
+      cancelled = true;
+      timers.forEach((timer) => window.clearTimeout(timer));
+    };
+  }, [lookup?.audioUrl, selected, settings?.accent]);
+
   const loadArticle = useCallback(async () => {
     try {
       const detail = await api<ArticleDetail>(`/articles/${id}`);

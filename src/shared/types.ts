@@ -10,7 +10,7 @@ export const ARTICLE_STATUSES = [
 ] as const;
 
 export type ArticleStatus = (typeof ARTICLE_STATUSES)[number];
-export type QueueStep = "extract" | "translate" | "voice";
+export type QueueStep = "extract" | "translate" | "voice" | "glossary";
 
 export interface QueueMessage {
   step: QueueStep;

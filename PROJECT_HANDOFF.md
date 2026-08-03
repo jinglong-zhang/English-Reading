@@ -38,7 +38,8 @@
 
 - 最新文章：`How the UK's extreme heat is shifting the conversation about air-con`
 - 文章 ID：`d8b63b9c-1e8d-476d-a623-913ebb05d2bc`
-- 3 页、18 个段落、27 个句子；Obsidian 全文 MP3 和 27/27 句时间戳均完成，状态为 `ready`。
+- 3 页、18 个段落、27 个句子；Obsidian 全文 MP3、27/27 句时间戳和覆盖全部 27 句的 283 条
+  查词缓存均完成，状态为 `ready`。
 - 旧样例：`Why Some Healthy Habits Still Take So Much Effort`
 
 - 文章 ID：`01c21eb9-ef29-454e-8ce8-499077d48b38`
@@ -118,6 +119,8 @@ migrations/0002_d1_object_store.sql
 migrations/0003_voice_revision.sql
 migrations/0004_remove_sentence_gap.sql
 migrations/0005_article_audio_track.sql
+migrations/0006_article_title_translation.sql
+migrations/0007_glossary_jobs.sql
 wrangler.jsonc            Cloudflare 资源与模型配置
 ```
 
@@ -208,8 +211,11 @@ MP3 URL 与词级时间戳。英式 `Neil` 暂时保留旧多模态逐句接口�
 
 查词链路于 2026-08-03 再次优化：`qwen3.5-flash` 只生成简短的中文语境义、词形和 IPA，输出限制
 为 120 tokens；同时并行调用免费的 Dictionary API，等待上限 900 ms，不再因词形变化串行进行
-第二次请求。美式单词发音与释义查询解耦：用户点发音时按需生成 Obsidian MP3 并写入 D1 缓存，
-以后直接播放；首次生成失败时前端使用设备英文系统语音兜底。英式设置仍优先使用免费词典录音。
+第二次请求。新增独立 glossary Queue：文章翻译完成后预先为每句较长的实词生成本句中文义并写入
+`lookup_cache`，正常阅读点击直接命中 D1，不再实时等待 AI。glossary 失败不影响文章 `ready`。
+美式单词发音不再在按钮点击路径生成：未缓存时按钮立即使用设备英文系统语音，同时后台生成
+Obsidian MP3；缓存完成后同一查词面板会静默刷新，后续点击直接播放 Obsidian。英式设置仍优先
+使用免费词典录音。
 结果不显示例句。欧路官方 OpenAPI 只开放生词本、笔记和
 语音评分等能力，没有返回词义/音标/发音的正式查词 API，因此未采用网页抓取方案。
 
@@ -249,7 +255,14 @@ uploading → extracting → queued → translating → voicing → ready
 - 每批结果立即写入 D1。
 - 模型漏掉某个 ID 时，自动对该段单独补译。
 - 重试时只查询 `translation_zh` 为空的段落，不重复整篇翻译。
-- 全部翻译完成后按英文句子拆分，并为整篇建立一个 voice 消息。
+- 全部翻译完成后按英文句子拆分，并依次投递 glossary 预热和整篇 voice 消息。
+
+### Glossary
+
+- job ID 为 `{articleId}:glossary:`，逐句按每次最多 8 个候选词生成词形、IPA 和本句中文义；真实
+  2–6 句批次均出现过不完整 JSON，因此不要改回按句批量。重试会跳过已经写入的 cache key。
+- 预热结果直接写入与实时查词共用的 `lookup_cache`，已有人工查词结果不会被覆盖。
+- 失败只记录 glossary job，不改变文章状态；实时查词仍是兜底路径。
 
 ### Voice
 
@@ -414,7 +427,7 @@ npm test
 npm run build
 ```
 
-当前 Vitest 有 15 项测试，覆盖预算日期、连续打卡、旧 WAV 连续音轨、CosyVoice SSE/时间戳映射、非流式 Obsidian 发音响应和免费词典结果解析。尚缺 API、Queue、Playwright 和真实 WebKit 自动化测试。
+当前 Vitest 有 17 项测试，覆盖预算日期、连续打卡、旧 WAV 连续音轨、CosyVoice SSE/时间戳映射、非流式 Obsidian 发音响应、glossary 候选词和免费词典结果解析。尚缺 API、Queue、Playwright 和真实 WebKit 自动化测试。
 
 数据库迁移：
 

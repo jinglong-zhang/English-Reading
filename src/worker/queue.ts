@@ -51,6 +51,38 @@ const titleTranslationSchema = {
   required: ["translationZh"]
 };
 
+const glossarySchema = {
+  type: "object",
+  additionalProperties: false,
+  properties: {
+    entries: {
+      type: "array",
+      items: {
+        type: "object",
+        additionalProperties: false,
+        properties: {
+          sentenceId: { type: "string" },
+          word: { type: "string" },
+          lemma: { type: "string" },
+          ipa: { type: "string" },
+          meaningZh: { type: "string" }
+        },
+        required: ["sentenceId", "word", "lemma", "ipa", "meaningZh"]
+      }
+    }
+  },
+  required: ["entries"]
+};
+
+const COMMON_LOOKUP_WORDS = new Set([
+  "about", "after", "again", "also", "another", "because", "before", "being", "between",
+  "could", "does", "doing", "during", "every", "first", "from", "have", "having", "into",
+  "itself", "more", "most", "much", "must", "only", "other", "over", "same", "should",
+  "some", "such", "than", "that", "their", "them", "then", "there", "these", "they", "this",
+  "those", "through", "under", "very", "what", "when", "where", "which", "while", "will",
+  "with", "would", "your"
+]);
+
 function cleanParagraphs(values: string[]) {
   return values
     .map((value) => value.replace(/\s+/g, " ").trim())
@@ -99,6 +131,14 @@ async function failJob(
   const job = await env.DB.prepare("SELECT attempts FROM jobs WHERE id=?")
     .bind(id)
     .first<{ attempts: number }>();
+  if (step === "glossary") {
+    await env.DB.prepare(
+      "UPDATE jobs SET status='failed',error_message=?,updated_at=CURRENT_TIMESTAMP WHERE id=?"
+    )
+      .bind(message.slice(0, 500), id)
+      .run();
+    return;
+  }
   const articleStatus = step === "voice" && Number(job?.attempts || 0) < 3 ? "voicing" : "failed";
   await env.DB.batch([
     env.DB.prepare(
@@ -330,18 +370,122 @@ async function translate(env: Env, message: QueueMessage) {
       "INSERT OR IGNORE INTO jobs(id,article_id,step,item_id,status) VALUES (?,?, 'voice','', 'queued')"
     ).bind(`${message.articleId}:voice:`, message.articleId)
   );
+  statements.push(
+    env.DB.prepare(
+      "INSERT OR IGNORE INTO jobs(id,article_id,step,item_id,status) VALUES (?,?, 'glossary','', 'queued')"
+    ).bind(`${message.articleId}:glossary:`, message.articleId)
+  );
   await env.DB.batch(statements);
   if (sentenceCount) {
-    await env.PROCESSING_QUEUE.send({
-      step: "voice",
-      articleId: message.articleId,
-      ownerEmail: message.ownerEmail
-    });
+    await env.PROCESSING_QUEUE.sendBatch([
+      {
+        body: {
+          step: "glossary",
+          articleId: message.articleId,
+          ownerEmail: message.ownerEmail
+        }
+      },
+      {
+        body: {
+          step: "voice",
+          articleId: message.articleId,
+          ownerEmail: message.ownerEmail
+        }
+      }
+    ]);
   } else {
     await env.DB.prepare("UPDATE articles SET status='ready' WHERE id=?")
       .bind(message.articleId)
       .run();
     await releaseReservation(env, message.ownerEmail, message.articleId);
+  }
+}
+
+export function lookupCandidates(textValue: string) {
+  return [
+    ...new Set(
+      (textValue.match(/[A-Za-z]+(?:['’-][A-Za-z]+)*/g) || [])
+        .map((word) => word.toLowerCase().replace("’", "'"))
+        .filter((word) => word.length >= 4 && !COMMON_LOOKUP_WORDS.has(word))
+    )
+  ];
+}
+
+async function glossary(env: Env, message: QueueMessage) {
+  const rows = await env.DB.prepare(
+    `SELECT s.id,s.source_text AS sourceText,p.translation_zh AS translationZh
+     FROM sentences s JOIN paragraphs p ON p.id=s.paragraph_id
+     WHERE s.article_id=? ORDER BY p.position,s.position`
+  )
+    .bind(message.articleId)
+    .all<{ id: string; sourceText: string; translationZh: string | null }>();
+  const existing = await env.DB.prepare("SELECT cache_key AS cacheKey FROM lookup_cache WHERE owner_email=?")
+    .bind(message.ownerEmail)
+    .all<{ cacheKey: string }>();
+  const existingKeys = new Set(existing.results.map((row) => row.cacheKey));
+  for (let sentenceIndex = 0; sentenceIndex < rows.results.length; sentenceIndex++) {
+    const sentence = rows.results[sentenceIndex];
+    const candidates = lookupCandidates(sentence.sourceText).filter(
+      (word) => !existingKeys.has(`${word}:${sentence.sourceText.toLowerCase()}`)
+    );
+    for (let chunkIndex = 0; chunkIndex < candidates.length; chunkIndex += 8) {
+      const chunk = candidates.slice(chunkIndex, chunkIndex + 8);
+      const item = {
+        sentenceId: sentence.id,
+        sentence: sentence.sourceText,
+        translation: sentence.translationZh || "",
+        candidates: chunk
+      };
+      const result = await structuredResponse<{
+        entries: Array<{
+          sentenceId: string;
+          word: string;
+          lemma: string;
+          ipa: string;
+          meaningZh: string;
+        }>;
+      }>(env, {
+        prompt:
+          "Create a reading glossary for every supplied candidate word. Use the sentence and Chinese paragraph translation to give only the concise Simplified Chinese meaning used in context. Preserve sentenceId and word exactly. IPA must be enclosed in slashes. Return one entry for every candidate.\n\n" +
+          JSON.stringify(item),
+        schemaName: "article_reading_glossary",
+        schema: glossarySchema,
+        model: "qwen3.5-flash",
+        maxTokens: 900
+      });
+      const inserts = result.data.entries.flatMap((entry) => {
+        const word = entry.word.toLowerCase().replace("’", "'").replace(/[^a-z'-]/g, "");
+        if (!chunk.includes(word) || !entry.meaningZh?.trim()) return [];
+        const cacheKey = `${word}:${sentence.sourceText.toLowerCase()}`;
+        existingKeys.add(cacheKey);
+        return [
+          env.DB.prepare(
+            `INSERT INTO lookup_cache(id,owner_email,cache_key,surface,lemma,ipa,meaning_zh,sentence)
+             VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(owner_email,cache_key) DO NOTHING`
+          ).bind(
+            crypto.randomUUID(),
+            message.ownerEmail,
+            cacheKey,
+            word,
+            entry.lemma.trim() || word,
+            entry.ipa.trim(),
+            entry.meaningZh.trim(),
+            sentence.sourceText
+          )
+        ];
+      });
+      if (inserts.length) await env.DB.batch(inserts);
+      await recordUsage(
+        env,
+        message.ownerEmail,
+        message.articleId,
+        "lookup",
+        result.inputTokens + result.outputTokens * 6,
+        `glossary-v2:${message.articleId}:${sentenceIndex}:${Math.floor(chunkIndex / 8)}`,
+        result.inputTokens,
+        result.outputTokens
+      );
+    }
   }
 }
 
@@ -485,6 +629,7 @@ async function processMessage(env: Env, message: QueueMessage) {
   try {
     if (message.step === "extract") await extract(env, message);
     if (message.step === "translate") await translate(env, message);
+    if (message.step === "glossary") await glossary(env, message);
     if (message.step === "voice") await voice(env, message);
     await completeJob(env, job.id);
   } catch (error) {
