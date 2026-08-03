@@ -206,10 +206,11 @@ Aiden/逐句 WAV，不要把旧文章当回归样例或批量重配。
 文本和 OCR 通过百炼 OpenAI 兼容接口调用；美式 TTS 使用 CosyVoice HTTP SSE 接口，读取完整
 MP3 URL 与词级时间戳。英式 `Neil` 暂时保留旧多模态逐句接口兼容路径。
 
-查词链路于 2026-08-02 优化：`qwen3.5-flash` 只生成简短的中文语境义和词形还原，
-同时并行调用免费的 Dictionary API 获取 IPA 与现成单词录音。结果不显示例句，也不再为每个新词
-串行调用 TTS、下载 WAV 和写入 D1。外部小型 MP3 由 Worker 代理并由浏览器缓存；没有录音或
-录音加载失败时，前端使用设备的英文系统语音兜底。欧路官方 OpenAPI 只开放生词本、笔记和
+查词链路于 2026-08-03 再次优化：`qwen3.5-flash` 只生成简短的中文语境义、词形和 IPA，输出限制
+为 120 tokens；同时并行调用免费的 Dictionary API，等待上限 900 ms，不再因词形变化串行进行
+第二次请求。美式单词发音与释义查询解耦：用户点发音时按需生成 Obsidian MP3 并写入 D1 缓存，
+以后直接播放；首次生成失败时前端使用设备英文系统语音兜底。英式设置仍优先使用免费词典录音。
+结果不显示例句。欧路官方 OpenAPI 只开放生词本、笔记和
 语音评分等能力，没有返回词义/音标/发音的正式查词 API，因此未采用网页抓取方案。
 
 继续使用 `qwen3.5-plus` 的原因：
@@ -367,7 +368,7 @@ uploading → extracting → queued → translating → voicing → ready
 - `GET /api/audio/:sentenceId`
 - `GET /api/audio-track/:articleId`（支持 HTTP Range）
 - `POST /api/lookup`
-- `GET /api/lookup/audio/:key`
+- `GET /api/lookup/audio/:id`
 - `GET /api/vocabulary`
 - `POST /api/vocabulary`
 - `PATCH /api/vocabulary/:id`
@@ -413,7 +414,7 @@ npm test
 npm run build
 ```
 
-当前 Vitest 有 14 项测试，覆盖预算日期、连续打卡、旧 WAV 连续音轨、CosyVoice SSE/时间戳映射和免费词典结果解析。尚缺 API、Queue、Playwright 和真实 WebKit 自动化测试。
+当前 Vitest 有 15 项测试，覆盖预算日期、连续打卡、旧 WAV 连续音轨、CosyVoice SSE/时间戳映射、非流式 Obsidian 发音响应和免费词典结果解析。尚缺 API、Queue、Playwright 和真实 WebKit 自动化测试。
 
 数据库迁移：
 

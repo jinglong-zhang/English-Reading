@@ -43,7 +43,7 @@ export async function lookupFreeDictionary(
   try {
     const response = await fetch(
       `https://api.dictionaryapi.dev/api/v2/entries/en/${encodeURIComponent(word)}`,
-      { signal: AbortSignal.timeout(1800) }
+      { signal: AbortSignal.timeout(900) }
     );
     if (!response.ok) return null;
     return parseDictionaryEntries(await response.json(), word, accent);

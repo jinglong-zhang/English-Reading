@@ -7,6 +7,7 @@ interface StructuredOptions {
   schemaName: string;
   schema: JsonSchema;
   model?: string;
+  maxTokens?: number;
 }
 
 export interface SpeechResult {
@@ -84,7 +85,8 @@ export async function structuredResponse<T>(
           content: `${options.prompt}\n\nJSON SCHEMA (${options.schemaName}):\n${JSON.stringify(options.schema)}`
         }
       ],
-      response_format: { type: "json_object" }
+      response_format: { type: "json_object" },
+      max_tokens: options.maxTokens
     })
   });
 

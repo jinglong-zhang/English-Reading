@@ -50,6 +50,7 @@ export default function ReaderPage() {
   const [selected, setSelected] = useState<SelectedWord | null>(null);
   const [lookup, setLookup] = useState<LookupResult | null>(null);
   const [lookupBusy, setLookupBusy] = useState(false);
+  const [pronunciationBusy, setPronunciationBusy] = useState(false);
   const [saved, setSaved] = useState(false);
   const [error, setError] = useState("");
   const audioRef = useRef<HTMLAudioElement>(null);
@@ -75,6 +76,7 @@ export default function ReaderPage() {
       audio.load();
     }
     window.speechSynthesis.cancel();
+    setPronunciationBusy(false);
   }, []);
 
   useEffect(() => stopPronunciation, [stopPronunciation]);
@@ -238,6 +240,7 @@ export default function ReaderPage() {
   function pronounceLookup() {
     if (!lookup) return;
     stopPronunciation();
+    setPronunciationBusy(true);
     const requestId = pronunciationRequestRef.current;
     let fallbackStarted = false;
     const speakWithDeviceVoice = () => {
@@ -247,6 +250,7 @@ export default function ReaderPage() {
       pronunciationAudioRef.current = null;
       if (audio) audio.pause();
       window.speechSynthesis.cancel();
+      setPronunciationBusy(false);
       const utterance = new SpeechSynthesisUtterance(lookup.lemma);
       utterance.lang = settings?.accent || "en-US";
       utterance.rate = 0.9;
@@ -261,11 +265,13 @@ export default function ReaderPage() {
       pronunciationAudioRef.current = audio;
       audio.preload = "auto";
       audio.playbackRate = 1;
+      audio.addEventListener("playing", () => setPronunciationBusy(false), { once: true });
       audio.addEventListener("error", speakWithDeviceVoice, { once: true });
       audio.addEventListener(
         "ended",
         () => {
           if (pronunciationAudioRef.current === audio) pronunciationAudioRef.current = null;
+          setPronunciationBusy(false);
         },
         { once: true }
       );
@@ -576,9 +582,14 @@ export default function ReaderPage() {
                   <button
                     className="pronounce"
                     onClick={pronounceLookup}
+                    disabled={pronunciationBusy}
                     aria-label={`播放 ${lookup.lemma} 的发音`}
                   >
-                    <Volume2 size={21} />
+                    {pronunciationBusy ? (
+                      <LoaderCircle className="spin" size={21} />
+                    ) : (
+                      <Volume2 size={21} />
+                    )}
                   </button>
                 </div>
                 <div className="lookup-meaning">

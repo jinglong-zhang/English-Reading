@@ -203,6 +203,58 @@ async function responseError(response: Response) {
   return detail.slice(0, 500) || response.statusText;
 }
 
+function validatedCosyAudioUrl(value: unknown) {
+  if (typeof value !== "string") throw new Error("Obsidian 没有返回音频地址");
+  const audioUrl = new URL(value);
+  if (audioUrl.protocol === "http:") audioUrl.protocol = "https:";
+  if (!audioUrl.hostname.endsWith("aliyuncs.com")) throw new Error("Obsidian 音频地址无效");
+  return audioUrl;
+}
+
+export function parseCosyAudioResponse(payload: unknown) {
+  const response = payload as any;
+  return {
+    audioUrl: validatedCosyAudioUrl(response?.output?.audio?.url).toString(),
+    characters: Number(response?.usage?.characters || 0)
+  };
+}
+
+export async function createObsidianPronunciation(env: Env, word: string) {
+  if (!env.BAILIAN_COSY_VOICE_US) throw new Error("Obsidian 音色尚未配置");
+  const response = await fetch(
+    env.BAILIAN_COSY_TTS_ENDPOINT ||
+      "https://dashscope.aliyuncs.com/api/v1/services/audio/tts/SpeechSynthesizer",
+    {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${env.BAILIAN_API_KEY}`,
+        "Content-Type": "application/json"
+      },
+      body: JSON.stringify({
+        model: env.BAILIAN_COSY_TTS_MODEL || "cosyvoice-v3.5-plus",
+        input: {
+          text: word,
+          voice: env.BAILIAN_COSY_VOICE_US,
+          format: "mp3",
+          sample_rate: 24000,
+          language_hints: ["en"],
+          instruction: "Pronounce the English word clearly and naturally. Say only the word.",
+          seed: 27183
+        }
+      })
+    }
+  );
+  if (!response.ok) {
+    throw new Error(`Obsidian 单词发音失败 (${response.status}): ${await responseError(response)}`);
+  }
+  const parsed = parseCosyAudioResponse(await response.json());
+  const audioResponse = await fetch(parsed.audioUrl);
+  if (!audioResponse.ok) throw new Error(`下载 Obsidian 单词发音失败 (${audioResponse.status})`);
+  const bytes = await audioResponse.arrayBuffer();
+  if (bytes.byteLength < 256) throw new Error("Obsidian 单词发音内容不完整");
+  return { bytes, characters: parsed.characters || word.length };
+}
+
 export async function createArticleNarration(
   env: Env,
   articleId: string,
@@ -243,9 +295,7 @@ export async function createArticleNarration(
   }
   const parsed = parseCosySse(await response.text());
   const timings = alignNarrationTimings(input.text, input.ranges, parsed.events);
-  const audioUrl = new URL(parsed.audioUrl);
-  if (audioUrl.protocol === "http:") audioUrl.protocol = "https:";
-  if (!audioUrl.hostname.endsWith("aliyuncs.com")) throw new Error("全文朗读音频地址无效");
+  const audioUrl = validatedCosyAudioUrl(parsed.audioUrl);
   const audioResponse = await fetch(audioUrl.toString());
   if (!audioResponse.ok) {
     throw new Error(`下载全文朗读失败 (${audioResponse.status})`);

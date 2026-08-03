@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   alignNarrationTimings,
   buildNarrationInput,
+  parseCosyAudioResponse,
   parseCosySse
 } from "../src/worker/articleNarration";
 
@@ -12,6 +13,15 @@ const sentences = [
 ];
 
 describe("whole-article narration", () => {
+  it("parses a non-streaming Obsidian pronunciation response", () => {
+    expect(
+      parseCosyAudioResponse({
+        output: { audio: { url: "http://result.aliyuncs.com/word.mp3" } },
+        usage: { characters: 6 }
+      })
+    ).toEqual({ audioUrl: "https://result.aliyuncs.com/word.mp3", characters: 6 });
+  });
+
   it("preserves sentence order and paragraph pauses", () => {
     const input = buildNarrationInput(sentences);
     expect(input.text).toBe("Heat is rising. Cities must adapt.\n\nHomes need cooling.");

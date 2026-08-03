@@ -3,8 +3,9 @@ import { z } from "zod";
 import type { ArticleDetail, ArticleSummary, Paragraph, Settings } from "../shared/types";
 import type { AppBindings } from "./auth";
 import { authenticate } from "./auth";
-import { currentSpend, estimateArticleMicroUsd, reserveBudget, shanghaiDate } from "./budget";
+import { currentSpend, estimateArticleMicroUsd, recordUsage, reserveBudget, shanghaiDate } from "./budget";
 import { structuredResponse } from "./ai";
+import { createObsidianPronunciation } from "./articleNarration";
 import { lookupFreeDictionary } from "./dictionary";
 import { computeStreak } from "./stats";
 import { deleteObjects, getObject, getObjectRange, putObject } from "./objectStore";
@@ -536,42 +537,42 @@ api.post("/lookup", async (c) => {
       .parse(await c.req.json());
     const normalized = input.surface.toLowerCase().replace(/[^a-z'-]/g, "");
     const cacheKey = `${normalized}:${input.sentence.toLowerCase()}`;
-    const cache = await c.env.DB.prepare(
-      `SELECT surface,lemma,ipa,meaning_zh AS meaningZh,sentence,audio_r2_key AS audioKey
-       FROM lookup_cache WHERE owner_email=? AND cache_key=?`
-    )
-      .bind(email, cacheKey)
-      .first<any>();
+    const [cache, settings] = await Promise.all([
+      c.env.DB.prepare(
+        `SELECT id,surface,lemma,ipa,meaning_zh AS meaningZh,sentence,audio_r2_key AS audioKey
+         FROM lookup_cache WHERE owner_email=? AND cache_key=?`
+      )
+        .bind(email, cacheKey)
+        .first<any>(),
+      c.env.DB.prepare(
+        "SELECT accent,monthly_budget_micro_usd AS budget FROM settings WHERE owner_email=?"
+      )
+        .bind(email)
+        .first<{ accent: "en-US" | "en-GB"; budget: number }>()
+    ]);
     if (cache) {
-      const audioUrl = cache.audioKey ? `/api/lookup/audio/${encodeURIComponent(cacheKey)}` : null;
-      const { audioKey: _audioKey, ...result } = cache;
+      const audioUrl =
+        settings?.accent === "en-US" || cache.audioKey ? `/api/lookup/audio/${cache.id}` : null;
+      const { id: _id, audioKey: _audioKey, ...result } = cache;
       return c.json({ ...result, audioUrl });
     }
-    const settings = await c.env.DB.prepare(
-      "SELECT accent,monthly_budget_micro_usd AS budget FROM settings WHERE owner_email=?"
-    )
-      .bind(email)
-      .first<{ accent: "en-US" | "en-GB"; budget: number }>();
     if ((await currentSpend(c.env, email)) + 50_000 > Number(settings?.budget || 5_000_000)) {
       throw new Error("本月 AI 预算不足，暂时不能查询新单词");
     }
     const dictionaryPromise = lookupFreeDictionary(normalized, settings?.accent || "en-US");
     const [result, initialDictionary] = await Promise.all([
       structuredResponse<{ lemma: string; ipa: string; meaningZh: string }>(c.env, {
-        prompt: `For the selected English word, return its dictionary lemma, IPA, and a concise Simplified Chinese meaning specifically in this sentence. No examples or commentary.\nWORD: ${input.surface}\nSENTENCE: ${input.sentence}`,
+        prompt: `Return the lemma, IPA, and a very concise Simplified Chinese meaning of this word in context.\nWORD: ${input.surface}\nCONTEXT: ${input.sentence}`,
         schemaName: "word_lookup",
         schema: lookupSchema,
-        model: "qwen3.5-flash"
+        model: "qwen3.5-flash",
+        maxTokens: 120
       }),
       dictionaryPromise
     ]);
     const lemma = result.data.lemma.trim() || normalized;
-    const dictionary =
-      initialDictionary?.ipa || initialDictionary?.audioUrl || lemma === normalized
-        ? initialDictionary
-        : await lookupFreeDictionary(lemma, settings?.accent || "en-US");
-    const ipa = dictionary?.ipa || result.data.ipa;
-    const audioUrl = dictionary?.audioUrl || null;
+    const ipa = initialDictionary?.ipa || result.data.ipa;
+    const audioKey = settings?.accent === "en-GB" ? initialDictionary?.audioUrl || null : null;
     const id = crypto.randomUUID();
     await c.env.DB.batch([
       c.env.DB.prepare(
@@ -582,11 +583,11 @@ api.post("/lookup", async (c) => {
         email,
         cacheKey,
         input.surface,
-        result.data.lemma,
-        result.data.ipa,
+        lemma,
+        ipa,
         result.data.meaningZh,
         input.sentence,
-        audioUrl
+        audioKey
       ),
       c.env.DB.prepare(
         `INSERT OR IGNORE INTO usage_ledger(id,owner_email,kind,amount_micro_usd,input_units,output_units,idempotency_key)
@@ -606,20 +607,45 @@ api.post("/lookup", async (c) => {
       ipa,
       meaningZh: result.data.meaningZh,
       sentence: input.sentence,
-      audioUrl: audioUrl ? `/api/lookup/audio/${encodeURIComponent(cacheKey)}` : null
+      audioUrl:
+        settings?.accent === "en-US" || audioKey ? `/api/lookup/audio/${id}` : null
     });
   } catch (error) {
     return jsonError(c, error);
   }
 });
 
-api.get("/lookup/audio/:key", async (c) => {
+api.get("/lookup/audio/:id", async (c) => {
+  const email = c.get("userEmail");
   const row = await c.env.DB.prepare(
-    "SELECT audio_r2_key AS key FROM lookup_cache WHERE owner_email=? AND cache_key=?"
+    `SELECT l.id,l.lemma,l.audio_r2_key AS key,s.accent
+     FROM lookup_cache l JOIN settings s ON s.owner_email=l.owner_email
+     WHERE l.owner_email=? AND l.id=?`
   )
-    .bind(c.get("userEmail"), decodeURIComponent(c.req.param("key")))
-    .first<{ key: string }>();
-  if (!row?.key) return c.json({ error: "发音不存在" }, 404);
+    .bind(email, c.req.param("id"))
+    .first<{ id: string; lemma: string; key: string | null; accent: "en-US" | "en-GB" }>();
+  if (!row) return c.json({ error: "发音不存在" }, 404);
+  if (row.accent === "en-US" && !row.key?.startsWith("lookup-audio/")) {
+    const pronunciation = await createObsidianPronunciation(c.env, row.lemma);
+    const objectKey = `lookup-audio/${email}/${row.id}.mp3`;
+    await putObject(c.env, objectKey, pronunciation.bytes, "audio/mpeg", true);
+    await c.env.DB.prepare(
+      "UPDATE lookup_cache SET audio_r2_key=? WHERE id=? AND owner_email=?"
+    )
+      .bind(objectKey, row.id, email)
+      .run();
+    await recordUsage(
+      c.env,
+      email,
+      null,
+      "speech",
+      pronunciation.characters * 12,
+      `lookup-pronunciation:${row.id}`,
+      pronunciation.characters
+    );
+    row.key = objectKey;
+  }
+  if (!row.key) return c.json({ error: "发音不存在" }, 404);
   if (row.key.startsWith("https://")) {
     const upstreamUrl = new URL(row.key);
     if (!new Set(["ssl.gstatic.com", "api.dictionaryapi.dev"]).has(upstreamUrl.hostname)) {
