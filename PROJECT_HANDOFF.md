@@ -2,7 +2,8 @@
 
 最后更新：2026-08-04（Asia/Shanghai）
 
-回归测试约定：涉及真实文章的数据验证只使用最新的 3 页、27 句文章
+回归测试约定：涉及查词预热的真实数据验证只使用最新的 9 页、95 句文章
+`4c605d62-d71e-46b2-91fb-20fbc2cd16e8`；配音时间轴回归仍可使用 3 页、27 句文章
 `d8b63b9c-1e8d-476d-a623-913ebb05d2bc`，不再使用 75 句旧文章作为测试样例。
 
 ## 1. 项目目标与当前状态
@@ -34,12 +35,14 @@
 
 <https://foreign-press-reading.daily-margin-reader.workers.dev>
 
-当前已有两篇真实文章处理完成：
+当前已有三篇真实文章处理完成：
 
-- 最新文章：`How the UK's extreme heat is shifting the conversation about air-con`
+- 最新文章：`These 6 Signs Mean You Carry a Rare Aura That Terrifies Most People`
+- 文章 ID：`4c605d62-d71e-46b2-91fb-20fbc2cd16e8`
+- 9 页、50 个段落、95 个句子，状态为 `ready`；六级水平完整词典卡片预热只在该文章试运行。
+- 次新文章：`How the UK's extreme heat is shifting the conversation about air-con`
 - 文章 ID：`d8b63b9c-1e8d-476d-a623-913ebb05d2bc`
-- 3 页、18 个段落、27 个句子；Obsidian 全文 MP3、27/27 句时间戳和覆盖全部 27 句的 283 条
-  查词缓存均完成，状态为 `ready`。
+- 3 页、18 个段落、27 个句子；Obsidian 全文 MP3 和 27/27 句时间戳完成，状态为 `ready`。
 - 旧样例：`Why Some Healthy Habits Still Take So Much Effort`
 
 - 文章 ID：`01c21eb9-ef29-454e-8ce8-499077d48b38`
@@ -214,8 +217,9 @@ MP3 URL 与词级时间戳。英式 `Neil` 暂时保留旧多模态逐句接口�
 排在首位；同时调用 Merriam-Webster 取得英文 `shortdef` 与录音，并以 Dictionary API 补充 IPA/音频。
 正常词条并行完成后一次显示，不再先出现释义、稍后插入来源行；仅词形语境与韦氏结果不匹配时补查 lemma。
 免费的 Dictionary API 等待上限 900 ms，不再因词形变化串行进行
-第二次请求。新增独立 glossary Queue：文章翻译完成后预先为每句较长的实词生成本句中文义并写入
-`lookup_cache`，正常阅读点击直接命中 D1，不再实时等待 AI。glossary 失败不影响文章 `ready`。
+第二次请求。独立 glossary Queue 先按“已掌握六级核心词汇”的水平从全文筛选最多 60 个可能查询的
+词，再为所有对应句子生成完整中文义项、词性和词形信息，同时预取韦氏英文义项与录音缓存。
+正常阅读点击直接命中 D1 和共享词典缓存，不再实时等待 AI；glossary 失败不影响文章 `ready`。
 单词发音在阅读页和生词本共用 `pronunciation_cache`：美音优先使用 Merriam-Webster's
 Collegiate® Dictionary 权威录音，再回退到 Dictionary API 中明确标记口音的录音；缺少可靠美音
 时不再使用设备系统语音。英音暂保留系统语音末级降级。Obsidian 仅用于整篇外刊朗读。
@@ -262,10 +266,13 @@ uploading → extracting → queued → translating → voicing → ready
 
 ### Glossary
 
-- job ID 为 `{articleId}:glossary:`；候选词跨句打包，每批最多 40 个，输出上限 7000 tokens，预计
-  27 句、约 283 个候选词从 29 次模型调用降至约 7–8 次。响应数量不完整会令任务重试，重试会跳过
-  已经写入的 cache key。旧版较大批次的不完整 JSON 主要符合输出 token 上限截断特征。
-- 预热结果直接写入与实时查词共用的 `lookup_cache`，已有人工查词结果不会被覆盖。
+- job ID 为 `{articleId}:glossary:`；Qwen Flash 先从去重后的全文候选词中选择六级以上、学术、低频、
+  语义不透明或容易误解的词，排除基础词、缩写和明显专名，每篇硬限制 60 个原词。
+- 入选词的每个句子语境按最多 20 条一批生成 `lemma`、原词 IPA、词性、词形说明和最多 4 个中文
+  常见义项；响应数量不完整会令任务重试，已生成的完整缓存会在重试时跳过。
+- 原词的韦氏英文 `shortdef` 和录音以最多 3 并发预取到共享 `pronunciation_cache`；仅原词缺少匹配
+  词性时补查 lemma，因此单篇最多 120 次韦氏请求，实际会因共享缓存而更少。
+- 预热结果直接写入与实时查词共用的 `lookup_cache`，只升级旧格式记录，不覆盖已有完整查词结果。
 - 失败只记录 glossary job，不改变文章状态；实时查词仍是兜底路径。
 
 ### Voice
@@ -431,7 +438,9 @@ npm test
 npm run build
 ```
 
-当前 Vitest 有 16 项测试，覆盖预算日期、连续打卡、旧 WAV 连续音轨、CosyVoice SSE/时间戳映射、glossary 候选词和免费词典结果解析。尚缺 API、Queue、Playwright 和真实 WebKit 自动化测试。
+当前 Vitest 有 23 项测试，覆盖预算日期、连续打卡、旧 WAV 连续音轨、CosyVoice SSE/时间戳映射、
+六级预热候选词清理/分组/限额，以及免费词典和韦氏词条解析。尚缺 API、Queue、Playwright 和真实
+WebKit 自动化测试。
 
 数据库迁移：
 

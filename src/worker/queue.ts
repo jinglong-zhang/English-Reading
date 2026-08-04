@@ -11,8 +11,12 @@ import {
   reserveBudget
 } from "./budget";
 import { deleteObjects, getObject, putObject } from "./objectStore";
+import { loadDictionaryBundle } from "./dictionaryCache";
 
 const PAGE_PROCESSING_CONCURRENCY = 3;
+const GLOSSARY_WORD_LIMIT = 60;
+const GLOSSARY_BATCH_SIZE = 20;
+const DICTIONARY_PREWARM_CONCURRENCY = 3;
 
 const extractionSchema = {
   type: "object",
@@ -51,6 +55,19 @@ const titleTranslationSchema = {
   required: ["translationZh"]
 };
 
+const glossarySelectionSchema = {
+  type: "object",
+  additionalProperties: false,
+  properties: {
+    words: {
+      type: "array",
+      maxItems: GLOSSARY_WORD_LIMIT,
+      items: { type: "string" }
+    }
+  },
+  required: ["words"]
+};
+
 const glossarySchema = {
   type: "object",
   additionalProperties: false,
@@ -65,9 +82,24 @@ const glossarySchema = {
           word: { type: "string" },
           lemma: { type: "string" },
           ipa: { type: "string" },
-          meaningZh: { type: "string" }
+          partOfSpeech: { type: "string" },
+          formLabel: { type: "string" },
+          definitionsZh: {
+            type: "array",
+            minItems: 1,
+            maxItems: 4,
+            items: { type: "string" }
+          }
         },
-        required: ["sentenceId", "word", "lemma", "ipa", "meaningZh"]
+        required: [
+          "sentenceId",
+          "word",
+          "lemma",
+          "ipa",
+          "partOfSpeech",
+          "formLabel",
+          "definitionsZh"
+        ]
       }
     }
   },
@@ -82,6 +114,8 @@ const COMMON_LOOKUP_WORDS = new Set([
   "those", "through", "under", "very", "what", "when", "where", "which", "while", "will",
   "with", "would", "your"
 ]);
+
+const CONTRACTION_PATTERN = /(?:n't|'(?:d|ll|m|re|ve))$/i;
 
 function cleanParagraphs(values: string[]) {
   return values
@@ -402,13 +436,105 @@ async function translate(env: Env, message: QueueMessage) {
 }
 
 export function lookupCandidates(textValue: string) {
-  return [
-    ...new Set(
-      (textValue.match(/[A-Za-z]+(?:['’-][A-Za-z]+)*/g) || [])
-        .map((word) => word.toLowerCase().replace("’", "'"))
-        .filter((word) => word.length >= 4 && !COMMON_LOOKUP_WORDS.has(word))
-    )
-  ];
+  const matches = [...textValue.matchAll(/[A-Za-z]+(?:['’-][A-Za-z]+)*/g)];
+  return [...new Set(matches.flatMap((match, index) => {
+    const original = match[0];
+    const word = original.toLowerCase().replace("’", "'");
+    const looksLikeProperName = index > 0 && /^[A-Z]/.test(original);
+    if (
+      word.length < 4 ||
+      COMMON_LOOKUP_WORDS.has(word) ||
+      CONTRACTION_PATTERN.test(word) ||
+      looksLikeProperName
+    ) return [];
+    return [word];
+  }))];
+}
+
+type GlossarySentence = {
+  id: string;
+  sourceText: string;
+  translationZh: string | null;
+};
+
+type CandidateOccurrence = {
+  sentenceId: string;
+  sentence: string;
+  translation: string;
+  word: string;
+};
+
+type CandidateGroup = {
+  word: string;
+  contexts: string[];
+  occurrences: CandidateOccurrence[];
+};
+
+type ExpandedGlossaryEntry = {
+  sentenceId: string;
+  word: string;
+  lemma: string;
+  ipa: string;
+  partOfSpeech: string;
+  formLabel: string;
+  definitionsZh: string[];
+};
+
+export function groupGlossaryCandidates(rows: GlossarySentence[]) {
+  const grouped = new Map<string, CandidateGroup>();
+  for (const row of rows) {
+    for (const word of lookupCandidates(row.sourceText)) {
+      const occurrence = {
+        sentenceId: row.id,
+        sentence: row.sourceText,
+        translation: row.translationZh || "",
+        word
+      };
+      const existing = grouped.get(word);
+      if (existing) {
+        existing.occurrences.push(occurrence);
+        if (existing.contexts.length < 2 && !existing.contexts.includes(row.sourceText)) {
+          existing.contexts.push(row.sourceText);
+        }
+      } else {
+        grouped.set(word, { word, contexts: [row.sourceText], occurrences: [occurrence] });
+      }
+    }
+  }
+  return grouped;
+}
+
+export function acceptSelectedWords(
+  candidates: Map<string, CandidateGroup>,
+  proposedWords: string[],
+  limit = GLOSSARY_WORD_LIMIT
+) {
+  const accepted: string[] = [];
+  const seen = new Set<string>();
+  for (const proposed of proposedWords) {
+    const word = proposed.toLowerCase().replace("’", "'").replace(/[^a-z'-]/g, "");
+    if (!word || seen.has(word) || !candidates.has(word)) continue;
+    seen.add(word);
+    accepted.push(word);
+    if (accepted.length === limit) break;
+  }
+  return accepted;
+}
+
+async function runWithConcurrency<T>(
+  values: T[],
+  concurrency: number,
+  worker: (value: T) => Promise<void>
+) {
+  let cursor = 0;
+  await Promise.all(
+    Array.from({ length: Math.min(concurrency, values.length) }, async () => {
+      while (cursor < values.length) {
+        const value = values[cursor++];
+        await worker(value);
+      }
+    })
+  );
 }
 
 async function glossary(env: Env, message: QueueMessage) {
@@ -419,85 +545,119 @@ async function glossary(env: Env, message: QueueMessage) {
   )
     .bind(message.articleId)
     .all<{ id: string; sourceText: string; translationZh: string | null }>();
-  const existing = await env.DB.prepare("SELECT cache_key AS cacheKey FROM lookup_cache WHERE owner_email=?")
-    .bind(message.ownerEmail)
-    .all<{ cacheKey: string }>();
-  const existingKeys = new Set(existing.results.map((row) => row.cacheKey));
-  type GlossaryItem = {
-    sentenceId: string;
-    sentence: string;
-    translation: string;
-    candidates: string[];
-  };
-  const items: GlossaryItem[] = rows.results.flatMap((sentence) => {
-    const candidates = lookupCandidates(sentence.sourceText).filter(
-      (word) => !existingKeys.has(`${word}:${sentence.sourceText.toLowerCase()}`)
-    );
-    const chunks: GlossaryItem[] = [];
-    for (let index = 0; index < candidates.length; index += 40) {
-      chunks.push({
-        sentenceId: sentence.id,
-        sentence: sentence.sourceText,
-        translation: sentence.translationZh || "",
-        candidates: candidates.slice(index, index + 40)
-      });
-    }
-    return chunks;
+  const candidates = groupGlossaryCandidates(rows.results);
+  if (!candidates.size) return;
+
+  const selectionResult = await structuredResponse<{ words: string[] }>(env, {
+    prompt:
+      "Select the English words that a Chinese learner who has mastered the core CET-6 vocabulary is " +
+      "still likely to look up while reading this magazine article. Focus on beyond-CET6, academic, " +
+      "low-frequency, idiomatic, context-opaque, or easily misunderstood words. Exclude basic/core CET-6 " +
+      "words, function words, contractions, and obvious names or places. Return at most 60 words, ordered " +
+      "from most useful to prewarm. Copy each word exactly from the supplied candidate list and do not invent " +
+      "words. Return fewer words when appropriate.\n\n" +
+      JSON.stringify([...candidates.values()].map(({ word, contexts }) => ({ word, contexts }))),
+    schemaName: "cet6_glossary_selection",
+    schema: glossarySelectionSchema,
+    model: "qwen3.5-flash",
+    maxTokens: 1200
   });
-  const batches: GlossaryItem[][] = [];
-  for (const item of items) {
-    const current = batches[batches.length - 1];
-    const currentSize = current?.reduce((sum, entry) => sum + entry.candidates.length, 0) || 0;
-    if (!current || currentSize + item.candidates.length > 40) batches.push([item]);
-    else current.push(item);
+  const selectedWords = acceptSelectedWords(candidates, selectionResult.data.words);
+  if (!selectedWords.length) throw new Error("Glossary selection returned no valid words");
+  await recordUsage(
+    env,
+    message.ownerEmail,
+    message.articleId,
+    "lookup",
+    selectionResult.inputTokens + selectionResult.outputTokens * 6,
+    `glossary-v4:${message.articleId}:selection`,
+    selectionResult.inputTokens,
+    selectionResult.outputTokens
+  );
+
+  const existing = await env.DB.prepare(
+    `SELECT cache_key AS cacheKey,part_of_speech AS partOfSpeech,
+      definitions_zh_json AS definitionsZhJson
+     FROM lookup_cache WHERE owner_email=?`
+  )
+    .bind(message.ownerEmail)
+    .all<{ cacheKey: string; partOfSpeech: string | null; definitionsZhJson: string | null }>();
+  const expandedKeys = new Set(
+    existing.results
+      .filter((row) => row.partOfSpeech && row.definitionsZhJson)
+      .map((row) => row.cacheKey)
+  );
+  const occurrences = selectedWords.flatMap((word) => candidates.get(word)!.occurrences)
+    .filter((item) => !expandedKeys.has(`${item.word}:${item.sentence.toLowerCase()}`));
+  const batches: CandidateOccurrence[][] = [];
+  for (let index = 0; index < occurrences.length; index += GLOSSARY_BATCH_SIZE) {
+    batches.push(occurrences.slice(index, index + GLOSSARY_BATCH_SIZE));
   }
+  const generatedEntries: ExpandedGlossaryEntry[] = [];
   for (let batchIndex = 0; batchIndex < batches.length; batchIndex++) {
     const batch = batches[batchIndex];
-    const result = await structuredResponse<{
-      entries: Array<{
-        sentenceId: string;
-        word: string;
-        lemma: string;
-        ipa: string;
-        meaningZh: string;
-      }>;
-    }>(env, {
+    const result = await structuredResponse<{ entries: ExpandedGlossaryEntry[] }>(env, {
       prompt:
-        "Create a reading glossary for every supplied candidate word. Use the sentence and Chinese paragraph translation to give only the concise Simplified Chinese meaning used in context. Preserve sentenceId and word exactly. IPA must be enclosed in slashes. Return one entry for every candidate.\n\n" +
+        "Create a complete bilingual learner's-dictionary analysis for every supplied word occurrence. " +
+        "Preserve sentenceId and word exactly. Return the dictionary lemma, IPA for the selected surface " +
+        "form enclosed in slashes, its part of speech in this sentence, and one to four distinct concise " +
+        "Simplified Chinese common meanings. Put the contextual meaning first. formLabel must be empty for " +
+        "an independent headword; for an inflected form use concise English such as 'past tense and past " +
+        "participle of ground'. Return exactly one entry for every supplied occurrence.\n\n" +
         JSON.stringify(batch),
-      schemaName: "article_reading_glossary",
+      schemaName: "article_dictionary_prewarm",
       schema: glossarySchema,
       model: "qwen3.5-flash",
-      maxTokens: 7000
+      maxTokens: 5000
     });
-    const sentenceById = new Map(batch.map((item) => [item.sentenceId, item]));
+    const occurrenceByKey = new Map(batch.map((item) => [`${item.sentenceId}:${item.word}`, item]));
     const acceptedKeys = new Set<string>();
     const inserts = result.data.entries.flatMap((entry) => {
-      const item = sentenceById.get(entry.sentenceId);
-      if (!item) return [];
       const word = entry.word.toLowerCase().replace("’", "'").replace(/[^a-z'-]/g, "");
-      if (!item.candidates.includes(word) || !entry.meaningZh?.trim()) return [];
+      const item = occurrenceByKey.get(`${entry.sentenceId}:${word}`);
+      if (!item) return [];
+      const definitionsZh = entry.definitionsZh.map((value) => value.trim()).filter(Boolean).slice(0, 4);
+      if (!entry.partOfSpeech?.trim() || !definitionsZh.length) return [];
       const cacheKey = `${word}:${item.sentence.toLowerCase()}`;
       if (acceptedKeys.has(cacheKey)) return [];
       acceptedKeys.add(cacheKey);
-      existingKeys.add(cacheKey);
+      const normalizedEntry = {
+        ...entry,
+        word,
+        lemma: entry.lemma.trim().toLowerCase() || word,
+        ipa: entry.ipa.trim(),
+        partOfSpeech: entry.partOfSpeech.trim().toLowerCase(),
+        formLabel: entry.formLabel.trim(),
+        definitionsZh
+      };
+      generatedEntries.push(normalizedEntry);
       return [
         env.DB.prepare(
-          `INSERT INTO lookup_cache(id,owner_email,cache_key,surface,lemma,ipa,meaning_zh,sentence)
-           VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(owner_email,cache_key) DO NOTHING`
+          `INSERT INTO lookup_cache(
+             id,owner_email,cache_key,surface,lemma,ipa,meaning_zh,sentence,
+             part_of_speech,form_label,definitions_zh_json
+           ) VALUES (?,?,?,?,?,?,?,?,?,?,?)
+           ON CONFLICT(owner_email,cache_key) DO UPDATE SET
+             surface=excluded.surface,lemma=excluded.lemma,ipa=excluded.ipa,
+             meaning_zh=excluded.meaning_zh,part_of_speech=excluded.part_of_speech,
+             form_label=excluded.form_label,definitions_zh_json=excluded.definitions_zh_json
+           WHERE lookup_cache.part_of_speech IS NULL OR lookup_cache.definitions_zh_json IS NULL`
         ).bind(
           crypto.randomUUID(),
           message.ownerEmail,
           cacheKey,
           word,
-          entry.lemma.trim() || word,
-          entry.ipa.trim(),
-          entry.meaningZh.trim(),
-          item.sentence
+          normalizedEntry.lemma,
+          normalizedEntry.ipa,
+          definitionsZh[0],
+          item.sentence,
+          normalizedEntry.partOfSpeech,
+          normalizedEntry.formLabel || null,
+          JSON.stringify(definitionsZh)
         )
       ];
     });
-    const expectedCount = batch.reduce((sum, item) => sum + item.candidates.length, 0);
+    const expectedCount = batch.length;
     if (acceptedKeys.size !== expectedCount) {
       throw new Error(`Glossary response incomplete: expected ${expectedCount}, received ${acceptedKeys.size}`);
     }
@@ -508,11 +668,33 @@ async function glossary(env: Env, message: QueueMessage) {
       message.articleId,
       "lookup",
       result.inputTokens + result.outputTokens * 6,
-      `glossary-v3:${message.articleId}:${batchIndex}`,
+      `glossary-v4:${message.articleId}:definitions:${batchIndex}`,
       result.inputTokens,
       result.outputTokens
     );
   }
+
+  const settings = await env.DB.prepare("SELECT accent FROM settings WHERE owner_email=?")
+    .bind(message.ownerEmail)
+    .first<{ accent: "en-US" | "en-GB" }>();
+  const accent = settings?.accent || "en-US";
+  const analysisByWord = new Map<string, ExpandedGlossaryEntry[]>();
+  for (const entry of generatedEntries) {
+    const values = analysisByWord.get(entry.word) || [];
+    values.push(entry);
+    analysisByWord.set(entry.word, values);
+  }
+  await runWithConcurrency(selectedWords, DICTIONARY_PREWARM_CONCURRENCY, async (word) => {
+    const surfaceDictionary = await loadDictionaryBundle(env, word, accent);
+    const analyses = analysisByWord.get(word) || [];
+    const needsLemma = analyses.find((entry) => {
+      const normalizedPart = entry.partOfSpeech.split(/\s+/)[0];
+      return entry.lemma !== word && !surfaceDictionary.definitions.some((definition) =>
+        definition.partOfSpeech.toLowerCase().includes(normalizedPart)
+      );
+    });
+    if (needsLemma) await loadDictionaryBundle(env, needsLemma.lemma, accent);
+  });
 }
 
 async function voiceSentence(env: Env, message: QueueMessage) {
