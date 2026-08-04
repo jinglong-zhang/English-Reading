@@ -192,13 +192,22 @@ export function alignNarrationTimings(
       endMs: Math.round(span.startMs + audioDuration * endRatio)
     };
   });
+  const minimumDuration = (index: number) => {
+    const spokenCharacters = ranges[index].sourceText.replace(/[^a-z0-9]/gi, "").length;
+    return Math.max(1, spokenCharacters * 18);
+  };
   for (let index = 1; index < timings.length; index++) {
     const previous = timings[index - 1];
     const current = timings[index];
-    const boundary = Math.max(previous.startMs, Math.round((previous.endMs + current.startMs) / 2));
+    const midpoint = Math.round((previous.endMs + current.startMs) / 2);
+    const lowerBound = previous.startMs + minimumDuration(index - 1);
+    const upperBound = current.endMs - minimumDuration(index);
+    const boundary = upperBound >= lowerBound
+      ? Math.min(upperBound, Math.max(lowerBound, midpoint))
+      : lowerBound;
     previous.endMs = boundary;
     current.startMs = boundary;
-    current.endMs = Math.max(current.endMs, current.startMs + 1);
+    current.endMs = Math.max(current.endMs, current.startMs + minimumDuration(index));
   }
   if (timings.length) timings[timings.length - 1].endMs += 250;
   const completed = timings.map((timing) => ({
@@ -207,7 +216,7 @@ export function alignNarrationTimings(
   }));
   for (let index = 0; index < completed.length; index++) {
     const spokenCharacters = ranges[index].sourceText.replace(/[^a-z0-9]/gi, "").length;
-    if (spokenCharacters >= 40 && completed[index].durationMs < spokenCharacters * 18) {
+    if (spokenCharacters >= 12 && completed[index].durationMs < spokenCharacters * 18) {
       throw new Error(`第 ${ranges[index].sentencePosition + 1} 句朗读时间戳明显不完整`);
     }
     if (index && completed[index].startMs !== completed[index - 1].endMs) {

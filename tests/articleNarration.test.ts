@@ -141,4 +141,24 @@ describe("whole-article narration", () => {
       ]
     }])).toThrow("明显不完整");
   });
+
+  it("preserves a playable interval for a short heading between overlapping timestamps", () => {
+    const headings = [
+      { id: "before", paragraphPosition: 0, sentencePosition: 0, sourceText: "Treat it as non-negotiable brain training." },
+      { id: "number", paragraphPosition: 1, sentencePosition: 0, sourceText: "4." },
+      { id: "heading", paragraphPosition: 1, sentencePosition: 1, sourceText: "Eat in a Way That Supports Steady Energy" },
+      { id: "after", paragraphPosition: 2, sentencePosition: 0, sourceText: "Your brain runs on what you feed it." }
+    ];
+    const input = buildNarrationInput(headings);
+    const events = headings.map((sentence, index) => ({
+      originalText: sentence.sourceText,
+      words: [
+        { text: sentence.sourceText.split(/\s/)[0], begin_index: 0, end_index: 1, begin_time: [0, 6800, 6900, 7000][index], end_time: [7000, 7000, 7100, 9000][index] }
+      ]
+    }));
+    const timings = alignNarrationTimings(input.text, input.ranges, events);
+    const heading = timings.find((timing) => timing.id === "heading")!;
+    expect(heading.durationMs).toBeGreaterThanOrEqual(594);
+    expect(timings.every((timing, index) => !index || timing.startMs === timings[index - 1].endMs)).toBe(true);
+  });
 });
