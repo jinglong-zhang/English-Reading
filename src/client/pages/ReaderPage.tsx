@@ -632,9 +632,11 @@ export default function ReaderPage() {
                       alt="Merriam-Webster"
                     />
                     <span>
-                      {lookup.pronunciation.source === "merriam-webster"
+                      {lookup.pronunciation.source === "merriam-webster" && lookup.definitionsEn.length
                         ? "Definitions and pronunciation from Merriam-Webster’s Collegiate® Dictionary"
-                        : "Definitions from Merriam-Webster’s Collegiate® Dictionary"}
+                        : lookup.pronunciation.source === "merriam-webster"
+                          ? "Pronunciation from Merriam-Webster’s Collegiate® Dictionary"
+                          : "Definitions from Merriam-Webster’s Collegiate® Dictionary"}
                     </span>
                   </a>
                 )}

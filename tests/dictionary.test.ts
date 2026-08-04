@@ -4,6 +4,8 @@ import {
   parseMerriamWebsterDictionary,
   parseDictionaryEntries,
   parseMerriamWebsterPronunciation,
+  parseMerriamWebsterPronunciations,
+  selectDictionaryPronunciation,
   selectDictionaryDefinitions
 } from "../src/worker/dictionary";
 
@@ -33,6 +35,13 @@ describe("free dictionary lookup", () => {
   it("returns null for a missing entry", () => {
     expect(parseDictionaryEntries([], "missing", "en-US")).toBeNull();
   });
+
+  it("does not accept an unlabelled fallback recording", () => {
+    expect(parseDictionaryEntries([{
+      word: "aura",
+      phonetics: [{ text: "ɔːrə", audio: "https://cdn.example/aura.mp3" }]
+    }], "aura", "en-US")?.audioUrl).toBeNull();
+  });
 });
 
 describe("Merriam-Webster pronunciation", () => {
@@ -60,6 +69,36 @@ describe("Merriam-Webster pronunciation", () => {
     expect(merriamWebsterAudioUrl("ggword")).toContain("/gg/ggword.mp3");
     expect(merriamWebsterAudioUrl("3d000001")).toContain("/number/3d000001.mp3");
     expect(merriamWebsterAudioUrl("apple001")).toContain("/a/apple001.mp3");
+  });
+
+  it("uses an exact derived noun recording instead of the parent verb", () => {
+    const payload = [{
+      meta: { id: "prioritize", stems: ["prioritize", "prioritization"] },
+      hwi: { hw: "pri*or*i*tize", prs: [{ sound: { audio: "priori01" } }] },
+      fl: "verb",
+      shortdef: ["to list or rate in order of priority"],
+      uros: [{
+        ure: "pri*or*i*ti*za*tion",
+        fl: "noun",
+        prs: [{ sound: { audio: "priori02" } }]
+      }]
+    }];
+    const candidates = parseMerriamWebsterPronunciations(payload, "prioritization");
+    expect(candidates).toHaveLength(1);
+    expect(selectDictionaryPronunciation(candidates, "prioritization", "noun")?.audioUrl)
+      .toContain("/p/priori02.mp3");
+    expect(parseMerriamWebsterPronunciation(payload, "prioritization")?.audioUrl)
+      .not.toContain("priori01");
+  });
+
+  it("does not borrow a parent recording when an exact inflection has none", () => {
+    const payload = [{
+      meta: { id: "ground", stems: ["ground", "grounded"] },
+      hwi: { hw: "ground", prs: [{ sound: { audio: "ground01" } }] },
+      fl: "verb",
+      ins: [{ if: "grounded" }]
+    }];
+    expect(parseMerriamWebsterPronunciations(payload, "grounded")).toEqual([]);
   });
 
   it("parses at most three entries and three cleaned short definitions per entry", () => {
@@ -110,5 +149,10 @@ describe("Merriam-Webster pronunciation", () => {
     ];
     expect(selectDictionaryDefinitions(grounded, ground, "adjective")[0].headword).toBe("grounded");
     expect(selectDictionaryDefinitions(grounded, ground, "verb")[0].headword).toBe("ground");
+  });
+
+  it("hides definitions with the wrong part of speech", () => {
+    const prioritize = [{ headword: "prioritize", partOfSpeech: "verb", senses: ["to rank"] }];
+    expect(selectDictionaryDefinitions(prioritize, [], "noun")).toEqual([]);
   });
 });

@@ -70,8 +70,8 @@ describe("whole-article narration", () => {
     expect(parsed.audioUrl).toBe("https://example.aliyuncs.com/all.mp3");
     expect(parsed.characters).toBe(34);
     expect(alignNarrationTimings(input.text, input.ranges, parsed.events)).toEqual([
-      { id: "s1", startMs: 0, endMs: 1100, durationMs: 1100 },
-      { id: "s2", startMs: 1100, endMs: 2350, durationMs: 1250 }
+      { id: "s1", startMs: 0, endMs: 1000, durationMs: 1000 },
+      { id: "s2", startMs: 1000, endMs: 2350, durationMs: 1350 }
     ]);
   });
 
@@ -87,8 +87,8 @@ describe("whole-article narration", () => {
       }
     ];
     const timings = alignNarrationTimings(input.text, input.ranges, events);
-    expect(timings[0]).toMatchObject({ id: "s1", startMs: 0, endMs: 941 });
-    expect(timings[1]).toMatchObject({ id: "s2", startMs: 941, endMs: 2250 });
+    expect(timings[0]).toMatchObject({ id: "s1", startMs: 0, endMs: 912 });
+    expect(timings[1]).toMatchObject({ id: "s2", startMs: 912, endMs: 2250 });
   });
 
   it("normalizes inconsistent model timestamps into a non-overlapping sequence", () => {
@@ -103,7 +103,42 @@ describe("whole-article narration", () => {
         words: [{ text: "Cities", begin_index: 0, end_index: 1, begin_time: 900, end_time: 1600 }]
       }
     ]);
-    expect(timings[0].endMs).toBe(1000);
-    expect(timings[1]).toMatchObject({ startMs: 1000, endMs: 1850 });
+    expect(timings[0].endMs).toBe(950);
+    expect(timings[1]).toMatchObject({ startMs: 950, endMs: 1850 });
+  });
+
+  it("matches words despite capitalization and smart punctuation differences", () => {
+    const special = [
+      { id: "a", paragraphPosition: 0, sentencePosition: 0, sourceText: "Keep it human: You’ll adapt—quickly." },
+      { id: "b", paragraphPosition: 0, sentencePosition: 1, sourceText: "Tomorrow is easier." }
+    ];
+    const input = buildNarrationInput(special);
+    const timings = alignNarrationTimings(input.text, input.ranges, [{
+      originalText: "KEEP IT HUMAN: YOU'LL ADAPT-QUICKLY. Tomorrow is easier.",
+      words: [
+        { text: "KEEP", begin_index: 0, end_index: 1, begin_time: 0, end_time: 300 },
+        { text: "quickly", begin_index: 0, end_index: 1, begin_time: 1700, end_time: 2200 },
+        { text: "Tomorrow", begin_index: 0, end_index: 1, begin_time: 2400, end_time: 2800 },
+        { text: "easier", begin_index: 0, end_index: 1, begin_time: 3300, end_time: 3800 }
+      ]
+    }]);
+    expect(timings[0].endMs).toBe(timings[1].startMs);
+    expect(timings[0].durationMs).toBeGreaterThan(1500);
+    expect(timings[1].durationMs).toBeGreaterThan(1000);
+  });
+
+  it("rejects a clearly truncated long-sentence timestamp", () => {
+    const long = [{
+      id: "long", paragraphPosition: 0, sentencePosition: 0,
+      sourceText: "This deliberately long sentence contains enough spoken characters to expose a badly truncated timestamp result."
+    }];
+    const input = buildNarrationInput(long);
+    expect(() => alignNarrationTimings(input.text, input.ranges, [{
+      originalText: input.text,
+      words: [
+        { text: "This", begin_index: 0, end_index: 1, begin_time: 0, end_time: 200 },
+        { text: "result", begin_index: 0, end_index: 1, begin_time: 600, end_time: 800 }
+      ]
+    }])).toThrow("明显不完整");
   });
 });

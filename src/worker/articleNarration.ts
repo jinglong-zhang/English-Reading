@@ -75,7 +75,14 @@ function normalizedWithMap(value: string) {
   const map: number[] = [];
   let inWhitespace = false;
   for (let index = 0; index < value.length; index++) {
-    const character = value[index];
+    const original = value[index];
+    const character = /[’‘]/.test(original)
+      ? "'"
+      : /[“”]/.test(original)
+        ? '"'
+        : /[‐‑‒–—―]/.test(original)
+          ? "-"
+          : original.toLowerCase();
     if (/\s/.test(character)) {
       if (inWhitespace) continue;
       normalized += " ";
@@ -102,20 +109,18 @@ export function alignNarrationTimings(
     startMs: number;
     endMs: number;
   }> = [];
-  let cursor = 0;
   const normalizedInput = normalizedWithMap(text);
   let normalizedCursor = 0;
   for (const event of events) {
-    let eventStart = text.indexOf(event.originalText, cursor);
-    if (eventStart < 0) {
-      const normalizedEvent = normalizedWithMap(event.originalText).normalized;
-      const found = normalizedInput.normalized.indexOf(normalizedEvent, normalizedCursor);
-      if (found < 0) throw new Error(`无法定位朗读片段：${event.originalText.slice(0, 60)}`);
-      eventStart = normalizedInput.map[found];
-      normalizedCursor = found + normalizedEvent.length;
-    }
-    cursor = eventStart + event.originalText.length;
-    let localWordCursor = 0;
+    const normalizedEventData = normalizedWithMap(event.originalText);
+    const normalizedEvent = normalizedEventData.normalized;
+    const foundEvent = normalizedInput.normalized.indexOf(normalizedEvent, normalizedCursor);
+    if (foundEvent < 0) throw new Error(`无法定位朗读片段：${event.originalText.slice(0, 60)}`);
+    const eventStart = normalizedInput.map[foundEvent];
+    const eventEndMap = normalizedInput.map[foundEvent + normalizedEvent.length - 1];
+    const eventEnd = (eventEndMap ?? eventStart) + 1;
+    normalizedCursor = foundEvent + normalizedEvent.length;
+    let normalizedWordCursor = 0;
     const eventWordTimes: Array<{ startMs: number; endMs: number }> = [];
     for (const word of event.words) {
       const beginIndex = Number(word.begin_index);
@@ -123,21 +128,27 @@ export function alignNarrationTimings(
       const beginTime = Number(word.begin_time);
       const endTime = Number(word.end_time);
       if (![beginIndex, endIndex, beginTime, endTime].every(Number.isFinite)) continue;
+      if (endTime <= beginTime) continue;
       eventWordTimes.push({ startMs: beginTime, endMs: endTime });
-      let localStart = beginIndex;
-      let localEnd = endIndex;
-      let positioned = !word.text;
-      if (word.text) {
-        const searchableWord = word.text.trim();
-        const found = event.originalText.indexOf(searchableWord, localWordCursor);
+      let localStart = -1;
+      let localEnd = -1;
+      const normalizedWord = normalizedWithMap(word.text?.trim() || "").normalized;
+      if (normalizedWord) {
+        const found = normalizedEvent.indexOf(normalizedWord, normalizedWordCursor);
         if (found >= 0) {
-          localStart = found;
-          localEnd = found + searchableWord.length;
-          localWordCursor = localEnd;
-          positioned = true;
+          localStart = normalizedEventData.map[found];
+          localEnd = (normalizedEventData.map[found + normalizedWord.length - 1] ?? localStart) + 1;
+          normalizedWordCursor = found + normalizedWord.length;
         }
       }
-      if (!positioned) continue;
+      if (localStart < 0 && endIndex > beginIndex && beginIndex >= 0 && endIndex <= event.originalText.length) {
+        const indexedText = event.originalText.slice(beginIndex, endIndex);
+        if (!normalizedWord || normalizedWithMap(indexedText).normalized === normalizedWord) {
+          localStart = beginIndex;
+          localEnd = endIndex;
+        }
+      }
+      if (localStart < 0) continue;
       globalWords.push({
         start: eventStart + localStart,
         end: eventStart + localEnd,
@@ -148,7 +159,7 @@ export function alignNarrationTimings(
     if (eventWordTimes.length) {
       eventSpans.push({
         start: eventStart,
-        end: eventStart + event.originalText.length,
+        end: eventEnd,
         startMs: eventWordTimes[0].startMs,
         endMs: eventWordTimes[eventWordTimes.length - 1].endMs
       });
@@ -164,38 +175,46 @@ export function alignNarrationTimings(
     : null;
   const timings = ranges.map((range) => {
     const words = globalWords.filter((word) => word.end > range.start && word.start < range.end);
-    if (!words.length) {
-      const span =
-        eventSpans.find((event) => event.end > range.start && event.start < range.end) || fullSpan;
-      if (!span) throw new Error(`第 ${range.sentencePosition + 1} 句缺少朗读时间戳`);
-      const characterDuration = Math.max(1, span.end - span.start);
-      const audioDuration = Math.max(0, span.endMs - span.startMs);
-      const startRatio = Math.max(0, range.start - span.start) / characterDuration;
-      const endRatio = Math.min(span.end, range.end) - span.start;
-      return {
-        id: range.id,
-        startMs: Math.round(span.startMs + audioDuration * startRatio),
-        endMs: Math.round(span.startMs + audioDuration * (endRatio / characterDuration))
-      };
-    }
+    const coverageMargin = Math.max(12, Math.round((range.end - range.start) * 0.2));
+    const coversEdges = words.length > 1 &&
+      words[0].start <= range.start + coverageMargin &&
+      words[words.length - 1].end >= range.end - coverageMargin;
+    if (coversEdges) return { id: range.id, startMs: words[0].startMs, endMs: words[words.length - 1].endMs };
+    const span = eventSpans.find((event) => event.end > range.start && event.start < range.end) || fullSpan;
+    if (!span) throw new Error(`第 ${range.sentencePosition + 1} 句缺少朗读时间戳`);
+    const characterDuration = Math.max(1, span.end - span.start);
+    const audioDuration = Math.max(0, span.endMs - span.startMs);
+    const startRatio = Math.max(0, range.start - span.start) / characterDuration;
+    const endRatio = (Math.min(span.end, range.end) - span.start) / characterDuration;
     return {
       id: range.id,
-      startMs: words[0].startMs,
-      endMs: words[words.length - 1].endMs
+      startMs: Math.round(span.startMs + audioDuration * startRatio),
+      endMs: Math.round(span.startMs + audioDuration * endRatio)
     };
   });
   for (let index = 1; index < timings.length; index++) {
-    timings[index].startMs = Math.max(timings[index].startMs, timings[index - 1].endMs);
-    timings[index].endMs = Math.max(timings[index].endMs, timings[index].startMs);
-  }
-  for (let index = 0; index < timings.length - 1; index++) {
-    timings[index].endMs = Math.max(timings[index].endMs, timings[index + 1].startMs);
+    const previous = timings[index - 1];
+    const current = timings[index];
+    const boundary = Math.max(previous.startMs, Math.round((previous.endMs + current.startMs) / 2));
+    previous.endMs = boundary;
+    current.startMs = boundary;
+    current.endMs = Math.max(current.endMs, current.startMs + 1);
   }
   if (timings.length) timings[timings.length - 1].endMs += 250;
-  return timings.map((timing) => ({
+  const completed = timings.map((timing) => ({
     ...timing,
     durationMs: Math.max(0, timing.endMs - timing.startMs)
   }));
+  for (let index = 0; index < completed.length; index++) {
+    const spokenCharacters = ranges[index].sourceText.replace(/[^a-z0-9]/gi, "").length;
+    if (spokenCharacters >= 40 && completed[index].durationMs < spokenCharacters * 18) {
+      throw new Error(`第 ${ranges[index].sentencePosition + 1} 句朗读时间戳明显不完整`);
+    }
+    if (index && completed[index].startMs !== completed[index - 1].endMs) {
+      throw new Error("朗读时间轴不连续");
+    }
+  }
+  return completed;
 }
 
 async function responseError(response: Response) {
