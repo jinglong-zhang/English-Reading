@@ -19,15 +19,43 @@ import {
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate, useParams } from "react-router-dom";
-import type { ArticleDetail, LookupResult, Sentence, Settings } from "../../shared/types";
+import type {
+  ArticleDetail,
+  LookupResult,
+  PronunciationResult,
+  Sentence,
+  Settings
+} from "../../shared/types";
 import { api } from "../api";
 import { Loading, Notice, StatusPill } from "../components";
 import { speakEnglishWord } from "../speech";
 
 type SelectedWord = { surface: string; sentence: Sentence };
+type ReadingToken =
+  | { kind: "text"; value: string }
+  | { kind: "word"; surface: string; suffix: string };
 
 function tokenize(text: string) {
-  return text.split(/([A-Za-z]+(?:['’-][A-Za-z]+)*)/g);
+  const tokens: ReadingToken[] = [];
+  const wordPattern = /[A-Za-z]+(?:['’-][A-Za-z]+)*/g;
+  let cursor = 0;
+
+  for (const match of text.matchAll(wordPattern)) {
+    const start = match.index;
+    if (start > cursor) tokens.push({ kind: "text", value: text.slice(cursor, start) });
+
+    const surface = match[0];
+    const wordEnd = start + surface.length;
+    const suffix = text
+      .slice(wordEnd)
+      .match(/^(?:[.,!?;:%…–—-]+|["'’”)\]}]+(?=\s|$))(?:["'’”)\]}]+)?/)?.[0] || "";
+
+    tokens.push({ kind: "word", surface, suffix });
+    cursor = wordEnd + suffix.length;
+  }
+
+  if (cursor < text.length) tokens.push({ kind: "text", value: text.slice(cursor) });
+  return tokens;
 }
 
 export default function ReaderPage() {
@@ -51,9 +79,13 @@ export default function ReaderPage() {
   const [selected, setSelected] = useState<SelectedWord | null>(null);
   const [lookup, setLookup] = useState<LookupResult | null>(null);
   const [lookupBusy, setLookupBusy] = useState(false);
+  const [pronunciation, setPronunciation] = useState<PronunciationResult | null>(null);
+  const [pronunciationBusy, setPronunciationBusy] = useState(false);
   const [saved, setSaved] = useState(false);
   const [error, setError] = useState("");
   const audioRef = useRef<HTMLAudioElement>(null);
+  const pronunciationAudioRef = useRef<HTMLAudioElement>(null);
+  const wordRequestRef = useRef(0);
   const playRequestRef = useRef(0);
   const playModeRef = useRef<"continuous" | "single">("continuous");
   const singleSentenceRef = useRef<number | null>(null);
@@ -66,6 +98,7 @@ export default function ReaderPage() {
 
   const stopPronunciation = useCallback(() => {
     window.speechSynthesis.cancel();
+    pronunciationAudioRef.current?.pause();
   }, []);
 
   useEffect(() => stopPronunciation, [stopPronunciation]);
@@ -190,22 +223,46 @@ export default function ReaderPage() {
   }
 
   async function selectWord(surface: string, sentence: Sentence) {
+    const requestId = ++wordRequestRef.current;
     stopPronunciation();
     setSelected({ surface, sentence });
     setLookup(null);
+    setPronunciation(null);
     setSaved(false);
     setLookupBusy(true);
+    setPronunciationBusy(true);
+    const accent = settings?.accent || "en-US";
+    void api<PronunciationResult>(
+      `/pronunciations/${encodeURIComponent(surface)}?accent=${encodeURIComponent(accent)}`
+    )
+      .then((result) => {
+        if (wordRequestRef.current !== requestId) return;
+        setPronunciation(result);
+        if (result.audioUrl && pronunciationAudioRef.current) {
+          pronunciationAudioRef.current.src = result.audioUrl;
+          pronunciationAudioRef.current.load();
+        }
+      })
+      .catch(() => {
+        if (wordRequestRef.current === requestId) {
+          setPronunciation({ word: surface, accent, status: "missing", audioUrl: null, source: null });
+        }
+      })
+      .finally(() => {
+        if (wordRequestRef.current === requestId) setPronunciationBusy(false);
+      });
     try {
-      setLookup(
-        await api<LookupResult>("/lookup", {
-          method: "POST",
-          body: JSON.stringify({ surface, sentence: sentence.sourceText })
-        })
-      );
+      const result = await api<LookupResult>("/lookup", {
+        method: "POST",
+        body: JSON.stringify({ surface, sentence: sentence.sourceText })
+      });
+      if (wordRequestRef.current === requestId) setLookup(result);
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      if (wordRequestRef.current === requestId) {
+        setError(err instanceof Error ? err.message : String(err));
+      }
     } finally {
-      setLookupBusy(false);
+      if (wordRequestRef.current === requestId) setLookupBusy(false);
     }
   }
 
@@ -228,7 +285,17 @@ export default function ReaderPage() {
 
   function pronounceLookup() {
     if (!lookup) return;
-    speakEnglishWord(lookup.lemma, settings?.accent || "en-US");
+    const audio = pronunciationAudioRef.current;
+    if (pronunciation?.status === "ready" && pronunciation.audioUrl && audio) {
+      audio.currentTime = 0;
+      void audio.play().catch(() => setError("发音暂时无法播放，请稍后再试"));
+      return;
+    }
+    if ((settings?.accent || "en-US") === "en-GB") {
+      speakEnglishWord(lookup.lemma, "en-GB");
+      return;
+    }
+    setError("这个词暂时没有可靠的美式词典录音");
   }
 
   async function complete() {
@@ -389,16 +456,18 @@ export default function ReaderPage() {
                           )}
                         </button>
                         {tokenize(sentence.sourceText).map((token, tokenIndex) =>
-                          /^[A-Za-z]/.test(token) ? (
-                            <button
-                              className="word"
-                              key={`${token}-${tokenIndex}`}
-                              onClick={() => selectWord(token, sentence)}
-                            >
-                              {token}
-                            </button>
+                          token.kind === "word" ? (
+                            <span className="word-unit" key={`${token.surface}-${tokenIndex}`}>
+                              <button
+                                className="word"
+                                onClick={() => selectWord(token.surface, sentence)}
+                              >
+                                {token.surface}
+                              </button>
+                              {token.suffix}
+                            </span>
                           ) : (
-                            <span key={`${token}-${tokenIndex}`}>{token}</span>
+                            <span key={`${token.value}-${tokenIndex}`}>{token.value}</span>
                           )
                         )}{" "}
                       </span>
@@ -453,6 +522,7 @@ export default function ReaderPage() {
           setPlaying(false);
         }}
       />
+      <audio ref={pronunciationAudioRef} preload="auto" />
       {narrationControlsVisible && (
         <div className="audio-dock">
           <button
@@ -532,11 +602,37 @@ export default function ReaderPage() {
                   <button
                     className="pronounce"
                     onClick={pronounceLookup}
+                    disabled={
+                      pronunciationBusy ||
+                      (pronunciation?.status === "missing" &&
+                        (settings?.accent || "en-US") === "en-US")
+                    }
                     aria-label={`播放 ${lookup.lemma} 的发音`}
                   >
-                    <Volume2 size={21} />
+                    {pronunciationBusy ? <LoaderCircle className="spin" size={21} /> : <Volume2 size={21} />}
                   </button>
                 </div>
+                {pronunciation?.source === "merriam-webster" && (
+                  <a
+                    className="pronunciation-credit"
+                    href="https://www.merriam-webster.com/"
+                    target="_blank"
+                    rel="noreferrer"
+                  >
+                    <img
+                      src="https://dictionaryapi.com/images/MWLogo.png"
+                      width="50"
+                      height="50"
+                      alt="Merriam-Webster"
+                    />
+                    <span>Pronunciation from Merriam-Webster’s Collegiate® Dictionary</span>
+                  </a>
+                )}
+                {!pronunciationBusy &&
+                  pronunciation?.status === "missing" &&
+                  (settings?.accent || "en-US") === "en-US" && (
+                    <div className="pronunciation-missing">暂无可靠的美式词典录音</div>
+                  )}
                 <div className="lookup-meaning">
                   <span>本句释义</span>
                   <strong>{lookup.meaningZh}</strong>

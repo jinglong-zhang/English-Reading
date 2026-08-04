@@ -1,5 +1,6 @@
-import { BookMarked, Check, RotateCcw, Search, Trash2, Volume2 } from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
+import { BookMarked, Check, LoaderCircle, RotateCcw, Search, Trash2, Volume2 } from "lucide-react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import type { PronunciationResult, Settings } from "../../shared/types";
 import { api } from "../api";
 import { EmptyState, Loading, Notice, PageTitle } from "../components";
 import { speakEnglishWord } from "../speech";
@@ -23,6 +24,9 @@ export default function VocabularyPage() {
   const [mastered, setMastered] = useState<"0" | "1" | "">("0");
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
+  const [accent, setAccent] = useState<"en-US" | "en-GB">("en-US");
+  const [pronunciations, setPronunciations] = useState<Record<string, PronunciationResult>>({});
+  const pronunciationAudioRef = useRef<HTMLAudioElement>(null);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -44,6 +48,46 @@ export default function VocabularyPage() {
     const timer = window.setTimeout(load, 200);
     return () => window.clearTimeout(timer);
   }, [load]);
+
+  useEffect(() => {
+    void api<Settings>("/settings").then((settings) => setAccent(settings.accent)).catch(() => undefined);
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    const words = [...new Set(items.map((item) => item.lemma.toLowerCase()))];
+    let cursor = 0;
+    async function worker() {
+      while (!cancelled && cursor < words.length) {
+        const word = words[cursor++];
+        try {
+          const result = await api<PronunciationResult>(
+            `/pronunciations/${encodeURIComponent(word)}?accent=${encodeURIComponent(accent)}`
+          );
+          if (!cancelled) setPronunciations((current) => ({ ...current, [word]: result }));
+        } catch {
+          // The vocabulary list remains usable when pronunciation metadata is temporarily unavailable.
+        }
+      }
+    }
+    void Promise.all([worker(), worker(), worker()]);
+    return () => {
+      cancelled = true;
+    };
+  }, [accent, items]);
+
+  function pronounce(item: VocabItem) {
+    const result = pronunciations[item.lemma.toLowerCase()];
+    const audio = pronunciationAudioRef.current;
+    if (result?.status === "ready" && result.audioUrl && audio) {
+      if (audio.src !== result.audioUrl) audio.src = result.audioUrl;
+      audio.currentTime = 0;
+      void audio.play().catch(() => setError("发音暂时无法播放，请稍后再试"));
+      return;
+    }
+    if (accent === "en-GB") speakEnglishWord(item.lemma, "en-GB");
+    else setError("这个词暂时没有可靠的美式词典录音");
+  }
 
   async function toggle(item: VocabItem) {
     await api(`/vocabulary/${item.id}`, {
@@ -90,10 +134,15 @@ export default function VocabularyPage() {
                 </div>
                 <button
                   className="pronounce small"
-                  onClick={() => speakEnglishWord(item.lemma)}
+                  onClick={() => pronounce(item)}
+                  disabled={!pronunciations[item.lemma.toLowerCase()]}
                   aria-label="播放发音"
                 >
-                  <Volume2 size={18} />
+                  {pronunciations[item.lemma.toLowerCase()] ? (
+                    <Volume2 size={18} />
+                  ) : (
+                    <LoaderCircle className="spin" size={18} />
+                  )}
                 </button>
               </header>
               <strong className="vocab-meaning">{item.meaningZh}</strong>
@@ -118,6 +167,23 @@ export default function VocabularyPage() {
           action={<BookMarked size={22} />}
         />
       )}
+      {Object.values(pronunciations).some((item) => item.source === "merriam-webster") && (
+        <a
+          className="pronunciation-credit vocabulary-credit"
+          href="https://www.merriam-webster.com/"
+          target="_blank"
+          rel="noreferrer"
+        >
+          <img
+            src="https://dictionaryapi.com/images/MWLogo.png"
+            width="50"
+            height="50"
+            alt="Merriam-Webster"
+          />
+          <span>Pronunciation from Merriam-Webster’s Collegiate® Dictionary</span>
+        </a>
+      )}
+      <audio ref={pronunciationAudioRef} preload="auto" />
     </div>
   );
 }

@@ -1,6 +1,6 @@
 # The Daily Margin：开发与交接文档
 
-最后更新：2026-08-03（Asia/Shanghai）
+最后更新：2026-08-04（Asia/Shanghai）
 
 回归测试约定：涉及真实文章的数据验证只使用最新的 3 页、27 句文章
 `d8b63b9c-1e8d-476d-a623-913ebb05d2bc`，不再使用 75 句旧文章作为测试样例。
@@ -157,6 +157,7 @@ Cloudflare Secret：
 
 - `BAILIAN_API_KEY`
 - `APP_PASSWORD`
+- `MERRIAM_WEBSTER_COLLEGIATE_KEY`
 
 两者已在线设置。密码和 API Key 不写入仓库。本次交接时已按用户要求更新登录密码；修改 `APP_PASSWORD` 会让所有已有 Cookie 自动失效，需要重新登录一次。
 
@@ -213,8 +214,9 @@ MP3 URL 与词级时间戳。英式 `Neil` 暂时保留旧多模态逐句接口�
 为 120 tokens；同时并行调用免费的 Dictionary API，等待上限 900 ms，不再因词形变化串行进行
 第二次请求。新增独立 glossary Queue：文章翻译完成后预先为每句较长的实词生成本句中文义并写入
 `lookup_cache`，正常阅读点击直接命中 D1，不再实时等待 AI。glossary 失败不影响文章 `ready`。
-单词发音在阅读页和生词本统一使用设备本地英语语音：优先匹配所选口音和设备上的优质语音，点击
-后立即播放，不请求或后台生成 Obsidian 单词 MP3。Obsidian 仅用于整篇外刊朗读。
+单词发音在阅读页和生词本共用 `pronunciation_cache`：美音优先使用 Merriam-Webster's
+Collegiate® Dictionary 权威录音，再回退到 Dictionary API 中明确标记口音的录音；缺少可靠美音
+时不再使用设备系统语音。英音暂保留系统语音末级降级。Obsidian 仅用于整篇外刊朗读。
 结果不显示例句。欧路官方 OpenAPI 只开放生词本、笔记和
 语音评分等能力，没有返回词义/音标/发音的正式查词 API，因此未采用网页抓取方案。
 
@@ -448,6 +450,7 @@ npx wrangler deploy
 npx wrangler secret put BAILIAN_API_KEY
 npx wrangler secret put BAILIAN_COSY_VOICE_US
 npx wrangler secret put APP_PASSWORD
+npx wrangler secret put MERRIAM_WEBSTER_COLLEGIATE_KEY
 ```
 
 ## 16. 常用线上排障命令
@@ -491,7 +494,20 @@ npx wrangler deployments status
 - 页面一直显示旧 UI：iOS PWA Service Worker 缓存；彻底关闭 PWA/Safari 再打开，必要时删除主屏幕图标后重新添加。
 - `workers.dev` 在公司电脑 TLS 失败：本地 DNS/代理可能错误解析；手机端此前可以访问。公网正确地址仍由 Cloudflare 部署输出为准。
 
-## 17. 下一阶段优先事项
+## 17. 单词发音（2026-08-04 更新）
+
+- 美式单词发音不再使用 Safari `speechSynthesis`。它与 iOS 翻译 App 的原生高质量语音并非同一
+  条链路，并且 Web Speech 可能在系统语音列表尚未加载时退回机械的默认音色。
+- 美音优先使用 Merriam-Webster's Collegiate® Dictionary 的权威录音，API key 只保存在
+  `MERRIAM_WEBSTER_COLLEGIATE_KEY` Worker Secret。实测 `stillness` 返回官方录音 `still001`。
+- 查词释义与发音元数据并行请求；录音 URL 写入 `pronunciation_cache` 后跨文章、跨语境复用，
+  客户端提前预载，点击喇叭即可播放。只缓存 URL，不把 Merriam-Webster 音频复制进 D1。
+- Merriam-Webster 没有录音时，仅接受 Dictionary API 中明确标注口音的录音。美音若两者都缺失，
+  明确提示“暂无可靠的美式词典录音”，不再静默退回系统合成音；英音暂保留系统语音作为末级降级。
+- Merriam-Webster 非商业 API 限制为每个 key 每天 1000 次，并要求展示官方标志；当前个人单用户用量
+  远低于限制。确定无录音的结果缓存 30 天，供应商临时失败不写负缓存。
+
+## 18. 下一阶段优先事项
 
 按优先级排序：
 
@@ -503,7 +519,7 @@ npx wrangler deployments status
 6. 清理旧的人工 review/confirm 兼容代码。
 7. 如果未来确有多用户需求，再考虑 Cloudflare Access 或正式 OAuth；目前不要做微信/QQ 登录。
 
-## 18. 新对话交接提示词
+## 19. 新对话交接提示词
 
 在新的 Codex 对话里可以直接发送：
 

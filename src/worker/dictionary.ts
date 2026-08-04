@@ -4,6 +4,13 @@ export type DictionaryResult = {
   audioUrl: string | null;
 };
 
+export type PronunciationSource = "merriam-webster" | "dictionaryapi";
+
+export type PronunciationLookup = {
+  audioUrl: string;
+  source: PronunciationSource;
+};
+
 type DictionaryEntry = {
   word?: string;
   phonetic?: string;
@@ -50,4 +57,61 @@ export async function lookupFreeDictionary(
   } catch {
     return null;
   }
+}
+
+type MerriamWebsterEntry = {
+  meta?: { id?: string; stems?: string[] };
+  hwi?: { prs?: Array<{ sound?: { audio?: string } }> };
+  vrs?: Array<{ prs?: Array<{ sound?: { audio?: string } }> }>;
+};
+
+export function merriamWebsterAudioUrl(audio: string) {
+  const subdirectory = audio.startsWith("bix")
+    ? "bix"
+    : audio.startsWith("gg")
+      ? "gg"
+      : /^[^a-z]/i.test(audio)
+        ? "number"
+        : audio[0].toLowerCase();
+  return `https://media.merriam-webster.com/audio/prons/en/us/mp3/${subdirectory}/${audio}.mp3`;
+}
+
+export function parseMerriamWebsterPronunciation(
+  payload: unknown,
+  requestedWord: string
+): PronunciationLookup | null {
+  if (!Array.isArray(payload)) return null;
+  const normalized = requestedWord.toLowerCase();
+  const entries = payload.filter(
+    (item): item is MerriamWebsterEntry => typeof item === "object" && item !== null
+  );
+  const ranked = entries.sort((left, right) => score(right) - score(left));
+  for (const entry of ranked) {
+    const pronunciations = [
+      ...(entry.hwi?.prs || []),
+      ...(entry.vrs || []).flatMap((variant) => variant.prs || [])
+    ];
+    const audio = pronunciations.find((item) => item.sound?.audio)?.sound?.audio;
+    if (audio) return { audioUrl: merriamWebsterAudioUrl(audio), source: "merriam-webster" };
+  }
+  return null;
+
+  function score(entry: MerriamWebsterEntry) {
+    const id = entry.meta?.id?.split(":")[0].toLowerCase();
+    if (id === normalized) return 2;
+    if (entry.meta?.stems?.some((stem) => stem.toLowerCase() === normalized)) return 1;
+    return 0;
+  }
+}
+
+export async function lookupMerriamWebsterPronunciation(
+  word: string,
+  apiKey: string
+): Promise<PronunciationLookup | null> {
+  const response = await fetch(
+    `https://www.dictionaryapi.com/api/v3/references/collegiate/json/${encodeURIComponent(word)}?key=${encodeURIComponent(apiKey)}`,
+    { signal: AbortSignal.timeout(1500) }
+  );
+  if (!response.ok) throw new Error(`Merriam-Webster pronunciation lookup failed (${response.status})`);
+  return parseMerriamWebsterPronunciation(await response.json(), word);
 }

@@ -15,6 +15,7 @@ export interface Env {
   BAILIAN_COSY_TTS_ENDPOINT?: string;
   BAILIAN_COSY_TTS_MODEL?: string;
   BAILIAN_COSY_VOICE_US?: string;
+  MERRIAM_WEBSTER_COLLEGIATE_KEY?: string;
   ACCESS_TEAM_DOMAIN: string;
   ACCESS_AUD: string;
   ALLOWED_EMAIL: string;

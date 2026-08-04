@@ -77,6 +77,14 @@ export interface LookupResult {
   audioUrl: string | null;
 }
 
+export interface PronunciationResult {
+  word: string;
+  accent: "en-US" | "en-GB";
+  status: "ready" | "missing";
+  audioUrl: string | null;
+  source: "merriam-webster" | "dictionaryapi" | null;
+}
+
 export interface DashboardData {
   today: string;
   streak: number;

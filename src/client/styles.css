@@ -1331,6 +1331,10 @@ a {
   cursor: pointer;
 }
 
+.word-unit {
+  white-space: nowrap;
+}
+
 .word:hover,
 .word:focus {
   border-bottom-color: var(--accent);
@@ -1554,6 +1558,40 @@ a {
 .pronounce.small {
   width: 36px;
   height: 36px;
+}
+
+.pronounce:disabled {
+  cursor: default;
+  opacity: 0.55;
+}
+
+.pronunciation-credit {
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  margin-top: 12px;
+  color: var(--muted);
+  font-size: 9px;
+  line-height: 1.35;
+  text-decoration: none;
+}
+
+.pronunciation-credit img {
+  width: 50px;
+  height: 50px;
+  flex: 0 0 50px;
+  object-fit: contain;
+}
+
+.pronunciation-missing {
+  margin-top: 10px;
+  color: var(--muted);
+  font-size: 10px;
+}
+
+.vocabulary-credit {
+  align-self: center;
+  margin: 8px auto 0;
 }
 
 .lookup-meaning {

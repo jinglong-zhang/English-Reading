@@ -5,7 +5,7 @@ import type { AppBindings } from "./auth";
 import { authenticate } from "./auth";
 import { currentSpend, estimateArticleMicroUsd, recordUsage, reserveBudget, shanghaiDate } from "./budget";
 import { structuredResponse } from "./ai";
-import { lookupFreeDictionary } from "./dictionary";
+import { lookupFreeDictionary, lookupMerriamWebsterPronunciation } from "./dictionary";
 import { computeStreak } from "./stats";
 import { deleteObjects, getObject, getObjectRange, putObject } from "./objectStore";
 
@@ -524,6 +524,79 @@ const lookupSchema = {
   },
   required: ["lemma", "ipa", "meaningZh"]
 };
+
+type PronunciationCacheRow = {
+  status: "ready" | "missing";
+  source: "merriam-webster" | "dictionaryapi" | null;
+  audioUrl: string | null;
+  isFreshMissing: number;
+};
+
+api.get("/pronunciations/:word", async (c) => {
+  try {
+    const word = c.req.param("word").toLowerCase().replace("’", "'").replace(/[^a-z'-]/g, "");
+    if (!word || word.length > 80) return c.json({ error: "单词格式无效" }, 400);
+    const accent = z.enum(["en-US", "en-GB"]).catch("en-US").parse(c.req.query("accent"));
+    const cached = await c.env.DB.prepare(
+      `SELECT status,source,audio_url AS audioUrl,
+        CASE WHEN checked_at >= datetime('now','-30 days') THEN 1 ELSE 0 END AS isFreshMissing
+       FROM pronunciation_cache WHERE normalized_word=? AND accent=?`
+    )
+      .bind(word, accent)
+      .first<PronunciationCacheRow>();
+    if (cached?.status === "ready" && cached.audioUrl) {
+      return c.json({ word, accent, status: "ready", audioUrl: cached.audioUrl, source: cached.source });
+    }
+    if (cached?.status === "missing" && cached.isFreshMissing) {
+      return c.json({ word, accent, status: "missing", audioUrl: null, source: null });
+    }
+
+    const freeDictionaryPromise = lookupFreeDictionary(word, accent);
+    let authoritativeLookupSucceeded = accent === "en-GB";
+    let merriamWebster: Awaited<ReturnType<typeof lookupMerriamWebsterPronunciation>> = null;
+    if (accent === "en-US" && c.env.MERRIAM_WEBSTER_COLLEGIATE_KEY) {
+      try {
+        merriamWebster = await lookupMerriamWebsterPronunciation(
+          word,
+          c.env.MERRIAM_WEBSTER_COLLEGIATE_KEY
+        );
+        authoritativeLookupSucceeded = true;
+      } catch {
+        // A transient vendor failure must not become a long-lived negative cache entry.
+      }
+    }
+    const freeDictionary = await freeDictionaryPromise;
+    const result =
+      merriamWebster ||
+      (freeDictionary?.audioUrl
+        ? { audioUrl: freeDictionary.audioUrl, source: "dictionaryapi" as const }
+        : null);
+    if (result) {
+      await c.env.DB.prepare(
+        `INSERT INTO pronunciation_cache(id,normalized_word,accent,status,source,audio_url,checked_at)
+         VALUES (?,?,?,'ready',?,?,CURRENT_TIMESTAMP)
+         ON CONFLICT(normalized_word,accent) DO UPDATE SET
+           status='ready',source=excluded.source,audio_url=excluded.audio_url,checked_at=CURRENT_TIMESTAMP`
+      )
+        .bind(crypto.randomUUID(), word, accent, result.source, result.audioUrl)
+        .run();
+      return c.json({ word, accent, status: "ready", ...result });
+    }
+    if (authoritativeLookupSucceeded) {
+      await c.env.DB.prepare(
+        `INSERT INTO pronunciation_cache(id,normalized_word,accent,status,source,audio_url,checked_at)
+         VALUES (?,?,?,'missing',NULL,NULL,CURRENT_TIMESTAMP)
+         ON CONFLICT(normalized_word,accent) DO UPDATE SET
+           status='missing',source=NULL,audio_url=NULL,checked_at=CURRENT_TIMESTAMP`
+      )
+        .bind(crypto.randomUUID(), word, accent)
+        .run();
+    }
+    return c.json({ word, accent, status: "missing", audioUrl: null, source: null });
+  } catch (error) {
+    return jsonError(c, error);
+  }
+});
 
 api.post("/lookup", async (c) => {
   const email = c.get("userEmail");
