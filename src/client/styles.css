@@ -1,4 +1,5 @@
 :root {
+  color-scheme: light;
   color: #201d19;
   background: #eee8de;
   font-family: Inter, ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
@@ -2086,32 +2087,81 @@ a {
 
 @media (prefers-color-scheme: dark) {
   :root {
-    color: #ebe3d8;
-    background: #1d1a17;
-    --ink: #eee6da;
-    --muted: #aaa095;
-    --paper: #24201c;
-    --paper-deep: #2e2924;
-    --line: #4b433b;
-    --accent: #d76868;
-    --accent-dark: #be5555;
-    --green: #8db092;
+    color-scheme: dark;
+    color: #f1e9de;
+    background: #171512;
+    --ink: #f1e9de;
+    --muted: #b8aea2;
+    --paper: #211e1a;
+    --paper-deep: #2d2823;
+    --line: #514940;
+    --accent: #e17676;
+    --accent-dark: #c95d5d;
+    --green: #9abc9f;
   }
 
   html,
   body {
-    background: #1d1a17;
+    background: #171512;
   }
 
   .masthead,
   .main,
   .review-layout {
-    background: #1d1a17;
+    background: #171512;
+  }
+
+  .login-page,
+  .login-loading {
+    background: #211e1a;
+  }
+
+  .login-card {
+    border-color: #514940;
+    background: #292520;
+    box-shadow: 0 18px 55px rgb(0 0 0 / 25%);
+  }
+
+  .login-card > p {
+    color: var(--muted);
+  }
+
+  .login-card input,
+  .search-box,
+  .field input,
+  .review-metadata input,
+  .filter-bar select,
+  .setting-row select,
+  .budget-input,
+  .paragraph-row textarea {
+    border-color: #5b5249;
+    color: var(--ink);
+    background: #302b26;
+    caret-color: var(--accent);
+  }
+
+  input::placeholder,
+  textarea::placeholder {
+    color: #8f857a;
+    opacity: 1;
+  }
+
+  input:-webkit-autofill,
+  input:-webkit-autofill:hover,
+  input:-webkit-autofill:focus {
+    -webkit-text-fill-color: var(--ink);
+    box-shadow: 0 0 0 1000px #302b26 inset;
   }
 
   .bottom-nav,
   .reader-topbar {
-    background: rgb(35 31 27 / 95%);
+    border-color: #4b433b;
+    background: rgb(35 31 27 / 96%);
+    box-shadow: 0 -10px 35px rgb(0 0 0 / 24%);
+  }
+
+  .nav-item {
+    color: #aaa095;
   }
 
   .article-card,
@@ -2125,14 +2175,90 @@ a {
     background: #29241f;
   }
 
-  .search-box,
-  .field input,
-  .review-metadata input,
-  .filter-bar select,
-  .setting-row select,
-  .budget-input {
-    color: var(--ink);
-    background: #29241f;
+  .streak-panel,
+  .paper-panel,
+  .settings-section {
+    background: rgb(41 37 32 / 88%);
+  }
+
+  .article-card:hover {
+    box-shadow: 0 12px 30px rgb(0 0 0 / 24%);
+  }
+
+  .article-icon,
+  .empty-mark,
+  .reader-actions .icon-button.active,
+  .pronounce {
+    background: #3a3029;
+  }
+
+  .status-pill {
+    color: #c9bfb3;
+    background: #3b3530;
+  }
+
+  .status-ready,
+  .vocab-card footer button {
+    color: #afd0b3;
+    background: #29372d;
+  }
+
+  .status-failed,
+  .retry-row {
+    color: #f09292;
+    background: #442828;
+  }
+
+  .status-needs_review {
+    color: #e0bd78;
+    background: #443923;
+  }
+
+  .progress-track,
+  .budget-track {
+    background: #403a34;
+  }
+
+  .muted {
+    color: #8f867d;
+  }
+
+  .empty-state,
+  .drop-zone,
+  .add-paragraph {
+    border-color: #62594f;
+  }
+
+  .drop-zone:hover {
+    background: rgb(255 255 255 / 5%);
+  }
+
+  .notice {
+    border-color: #665a4b;
+    color: #d4c8ba;
+    background: #352f29;
+  }
+
+  .notice.error {
+    border-color: #7d4747;
+    color: #f0aaaa;
+    background: #442828;
+  }
+
+  .notice.success {
+    border-color: #506955;
+    color: #b4d2b8;
+    background: #29372d;
+  }
+
+  .page-thumb,
+  .page-tools button {
+    color: #b7ada1;
+    background: #37312b;
+  }
+
+  .paragraph-tools {
+    border-top-color: var(--line);
   }
 
   .today-hero {
@@ -2145,8 +2271,19 @@ a {
     background: var(--paper);
   }
 
+  .audio-generation-banner {
+    border-color: #5a5046;
+    color: var(--ink);
+    background: #302a24;
+  }
+
   .english-copy {
-    color: #eee5da;
+    color: var(--ink);
+  }
+
+  .sentence.speaking {
+    background: #514222;
+    box-shadow: 4px 0 #514222, -4px 0 #514222;
   }
 
   .sentence-play {
@@ -2163,5 +2300,70 @@ a {
 
   .reader-actions .icon-button.active {
     background: #3a332d;
+  }
+
+  .translation-copy {
+    border-top-color: #49423b;
+    color: #c2b7aa;
+  }
+
+  .translation-copy > span {
+    color: #211e1a;
+    background: #b7aa9b;
+  }
+
+  .sheet-backdrop {
+    background: rgb(0 0 0 / 58%);
+  }
+
+  .lookup-sheet {
+    color: var(--ink);
+    box-shadow: 0 -22px 50px rgb(0 0 0 / 42%);
+  }
+
+  .sheet-handle {
+    background: #665d54;
+  }
+
+  .sheet-close {
+    color: #d0c5b8;
+    background: #3a342e;
+  }
+
+  .lookup-definitions,
+  .lookup-meaning {
+    background: #342e28;
+  }
+
+  .lookup-definitions-en {
+    border-left-color: #9a9188;
+    background: #302b26;
+  }
+
+  .lookup-definitions-en section + section,
+  .vocab-card footer,
+  .setting-row,
+  .toggle-row {
+    border-color: var(--line);
+  }
+
+  .vocab-english-definitions,
+  .segmented button {
+    color: var(--ink);
+    background: #302b26;
+  }
+
+  .vocab-source {
+    color: #9e9489;
+  }
+
+  .budget-card {
+    background: #342f29;
+  }
+
+  .security-card {
+    border-color: #506955;
+    color: #b4d2b8;
+    background: #29372d;
   }
 }
