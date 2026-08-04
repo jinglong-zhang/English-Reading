@@ -45,7 +45,7 @@ describe("article glossary prewarming", () => {
   });
 
   it("accepts only supplied unique words and enforces the prewarm limit", () => {
-    const rows = Array.from({ length: 65 }, (_, index) => ({
+    const rows = Array.from({ length: 125 }, (_, index) => ({
       id: `s${index}`,
       sourceText: `Context contains vocabularyword${String.fromCharCode(97 + Math.floor(index / 26))}${String.fromCharCode(97 + (index % 26))}.`,
       translationZh: "语境"
@@ -53,8 +53,8 @@ describe("article glossary prewarming", () => {
     const candidates = groupGlossaryCandidates(rows);
     const proposed = [...candidates.keys(), "invented", ...candidates.keys()];
     const accepted = acceptSelectedWords(candidates, proposed);
-    expect(accepted).toHaveLength(60);
-    expect(new Set(accepted).size).toBe(60);
+    expect(accepted).toHaveLength(120);
+    expect(new Set(accepted).size).toBe(120);
     expect(accepted).not.toContain("invented");
   });
 });

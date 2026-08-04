@@ -14,7 +14,7 @@ import { deleteObjects, getObject, putObject } from "./objectStore";
 import { loadDictionaryBundle } from "./dictionaryCache";
 
 const PAGE_PROCESSING_CONCURRENCY = 3;
-const GLOSSARY_WORD_LIMIT = 60;
+const GLOSSARY_WORD_LIMIT = 120;
 const GLOSSARY_BATCH_SIZE = 20;
 const DICTIONARY_PREWARM_CONCURRENCY = 3;
 
@@ -551,11 +551,13 @@ async function glossary(env: Env, message: QueueMessage) {
   const selectionResult = await structuredResponse<{ words: string[] }>(env, {
     prompt:
       "Select the English words that a Chinese learner who has mastered the core CET-6 vocabulary is " +
-      "still likely to look up while reading this magazine article. Focus on beyond-CET6, academic, " +
-      "low-frequency, idiomatic, context-opaque, or easily misunderstood words. Exclude basic/core CET-6 " +
-      "words, function words, contractions, and obvious names or places. Return at most 60 words, ordered " +
-      "from most useful to prewarm. Copy each word exactly from the supplied candidate list and do not invent " +
-      "words. Return fewer words when appropriate.\n\n" +
+      "still likely to look up while reading this magazine article. Include beyond-CET6, academic, " +
+      "low-frequency, idiomatic, context-opaque, or easily misunderstood words. Also include familiar CET-6 " +
+      "words when this sentence uses a less familiar sense, or when an inflected form is difficult to recognize. " +
+      "Exclude function words, contractions, obvious names or places, and basic words whose meaning is immediately " +
+      "clear in context. Aim for 60 to 100 words when the article contains enough useful candidates, with an absolute " +
+      "maximum of 120. Do not pad a simple article with obvious words. Order the result from most useful to prewarm. " +
+      "Copy each word exactly from the supplied candidate list and do not invent words.\n\n" +
       JSON.stringify([...candidates.values()].map(({ word, contexts }) => ({ word, contexts }))),
     schemaName: "cet6_glossary_selection",
     schema: glossarySelectionSchema,
@@ -570,7 +572,7 @@ async function glossary(env: Env, message: QueueMessage) {
     message.articleId,
     "lookup",
     selectionResult.inputTokens + selectionResult.outputTokens * 6,
-    `glossary-v4:${message.articleId}:selection`,
+    `glossary-v5:${message.articleId}:selection`,
     selectionResult.inputTokens,
     selectionResult.outputTokens
   );
@@ -668,7 +670,7 @@ async function glossary(env: Env, message: QueueMessage) {
       message.articleId,
       "lookup",
       result.inputTokens + result.outputTokens * 6,
-      `glossary-v4:${message.articleId}:definitions:${batchIndex}`,
+      `glossary-v5:${message.articleId}:definitions:${batchIndex}`,
       result.inputTokens,
       result.outputTokens
     );
