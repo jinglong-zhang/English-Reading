@@ -27,6 +27,7 @@ import type {
 } from "../../shared/types";
 import { api } from "../api";
 import { Loading, Notice, StatusPill } from "../components";
+import { isHighlightedReadingWord, normalizeReadingWord } from "../readingWords";
 import { speakEnglishWord } from "../speech";
 
 type SelectedWord = { surface: string; sentence: Sentence };
@@ -401,6 +402,7 @@ export default function ReaderPage() {
                 <div className="english-copy">
                   {paragraph.sentences.map((sentence) => {
                     const index = sentences.findIndex((item) => item.id === sentence.id);
+                    const highlightedWords = new Set(sentence.highlightedWords);
                     return (
                       <span
                         key={sentence.id}
@@ -440,8 +442,23 @@ export default function ReaderPage() {
                           token.kind === "word" ? (
                             <span className="word-unit" key={`${token.surface}-${tokenIndex}`}>
                               <button
-                                className="word"
+                                className={`word ${
+                                  isHighlightedReadingWord(token.surface, highlightedWords)
+                                    ? "word-highlighted"
+                                    : ""
+                                } ${
+                                  selected?.sentence.id === sentence.id &&
+                                  normalizeReadingWord(selected.surface) ===
+                                    normalizeReadingWord(token.surface)
+                                    ? "selected"
+                                    : ""
+                                }`}
                                 onClick={() => selectWord(token.surface, sentence)}
+                                title={
+                                  isHighlightedReadingWord(token.surface, highlightedWords)
+                                    ? "重点词汇 · 已缓存词典卡片"
+                                    : undefined
+                                }
                               >
                                 {token.surface}
                               </button>

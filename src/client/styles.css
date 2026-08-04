@@ -1343,6 +1343,18 @@ a {
   outline: 0;
 }
 
+.word.word-highlighted {
+  border-bottom-color: currentColor;
+  color: var(--accent);
+}
+
+.word.selected {
+  border-bottom-color: var(--accent);
+  color: var(--accent);
+  background: rgb(152 46 47 / 10%);
+  box-shadow: 2px 0 rgb(152 46 47 / 10%), -2px 0 rgb(152 46 47 / 10%);
+}
+
 .translation-copy {
   display: grid;
   grid-template-columns: 25px 1fr;
@@ -2284,6 +2296,11 @@ a {
   .sentence.speaking {
     background: #514222;
     box-shadow: 4px 0 #514222, -4px 0 #514222;
+  }
+
+  .word.selected {
+    background: rgb(225 118 118 / 14%);
+    box-shadow: 2px 0 rgb(225 118 118 / 14%), -2px 0 rgb(225 118 118 / 14%);
   }
 
   .sentence-play {

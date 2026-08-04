@@ -38,6 +38,7 @@ export interface Sentence {
   paragraphId: string;
   position: number;
   sourceText: string;
+  highlightedWords: string[];
   audioReady: boolean;
   durationMs: number | null;
   audioStartMs: number | null;

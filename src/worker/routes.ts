@@ -71,6 +71,19 @@ async function getArticleDetail(
   )
     .bind(id)
     .all<any>();
+  const highlightedWords = await env.DB.prepare(
+    `SELECT LOWER(surface) AS surface,LOWER(sentence) AS sentenceKey
+     FROM lookup_cache WHERE owner_email=? AND part_of_speech IS NOT NULL
+       AND definitions_zh_json IS NOT NULL`
+  )
+    .bind(email)
+    .all<{ sentenceKey: string; surface: string }>();
+  const highlightedBySentence = new Map<string, Set<string>>();
+  for (const row of highlightedWords.results) {
+    const words = highlightedBySentence.get(row.sentenceKey) || new Set<string>();
+    words.add(row.surface);
+    highlightedBySentence.set(row.sentenceKey, words);
+  }
   return {
     ...article,
     originalFilename: metadata?.originalFilename || null,
@@ -80,7 +93,13 @@ async function getArticleDetail(
       ...paragraph,
       sentences: sentences.results
         .filter((sentence) => sentence.paragraphId === paragraph.id)
-        .map((sentence) => ({ ...sentence, audioReady: Boolean(sentence.audioReady) }))
+        .map((sentence) => ({
+          ...sentence,
+          highlightedWords: [
+            ...(highlightedBySentence.get(sentence.sourceText.toLowerCase()) || [])
+          ],
+          audioReady: Boolean(sentence.audioReady)
+        }))
     }))
   };
 }
