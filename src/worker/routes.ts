@@ -1,11 +1,23 @@
 import { Hono } from "hono";
 import { z } from "zod";
-import type { ArticleDetail, ArticleSummary, Paragraph, Settings } from "../shared/types";
+import type {
+  ArticleDetail,
+  ArticleSummary,
+  DictionaryDefinitionGroup,
+  Paragraph,
+  PronunciationResult,
+  Settings
+} from "../shared/types";
 import type { AppBindings } from "./auth";
 import { authenticate } from "./auth";
 import { currentSpend, estimateArticleMicroUsd, recordUsage, reserveBudget, shanghaiDate } from "./budget";
 import { structuredResponse } from "./ai";
-import { lookupFreeDictionary, lookupMerriamWebsterPronunciation } from "./dictionary";
+import {
+  lookupFreeDictionary,
+  lookupMerriamWebsterDictionary,
+  lookupMerriamWebsterPronunciation,
+  selectDictionaryDefinitions
+} from "./dictionary";
 import { computeStreak } from "./stats";
 import { deleteObjects, getObject, getObjectRange, putObject } from "./objectStore";
 
@@ -520,9 +532,24 @@ const lookupSchema = {
   properties: {
     lemma: { type: "string" },
     ipa: { type: "string" },
-    meaningZh: { type: "string" }
+    partOfSpeech: { type: "string" },
+    formLabel: { type: "string" },
+    definitionsZh: {
+      type: "array",
+      minItems: 1,
+      maxItems: 4,
+      items: { type: "string" }
+    }
   },
-  required: ["lemma", "ipa", "meaningZh"]
+  required: ["lemma", "ipa", "partOfSpeech", "formLabel", "definitionsZh"]
+};
+
+type LookupAnalysis = {
+  lemma: string;
+  ipa: string;
+  partOfSpeech: string;
+  formLabel: string;
+  definitionsZh: string[];
 };
 
 type PronunciationCacheRow = {
@@ -530,7 +557,113 @@ type PronunciationCacheRow = {
   source: "merriam-webster" | "dictionaryapi" | null;
   audioUrl: string | null;
   isFreshMissing: number;
+  dictionaryHeadword?: string | null;
+  entriesJson?: string | null;
 };
+
+type DictionaryBundle = {
+  definitions: DictionaryDefinitionGroup[];
+  headword: string;
+  ipa: string;
+  pronunciation: PronunciationResult;
+};
+
+function parsedArray<T>(value: string | null | undefined): T[] {
+  if (!value) return [];
+  try {
+    const parsed = JSON.parse(value);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+async function loadDictionaryBundle(
+  env: AppBindings["Bindings"],
+  word: string,
+  accent: "en-US" | "en-GB"
+): Promise<DictionaryBundle> {
+  const cached = await env.DB.prepare(
+    `SELECT status,source,audio_url AS audioUrl,dictionary_headword AS dictionaryHeadword,
+      entries_json AS entriesJson,
+      CASE WHEN checked_at >= datetime('now','-30 days') THEN 1 ELSE 0 END AS isFreshMissing
+     FROM pronunciation_cache WHERE normalized_word=? AND accent=?`
+  )
+    .bind(word, accent)
+    .first<PronunciationCacheRow>();
+  const cachedDefinitions = parsedArray<DictionaryDefinitionGroup>(cached?.entriesJson);
+  if (cachedDefinitions.length) {
+    return {
+      definitions: cachedDefinitions,
+      headword: cached?.dictionaryHeadword || word,
+      ipa: "",
+      pronunciation: {
+        word,
+        accent,
+        status: cached?.audioUrl ? "ready" : "missing",
+        audioUrl: cached?.audioUrl || null,
+        source: cached?.source || null
+      }
+    };
+  }
+  if (cached?.status === "missing" && cached.isFreshMissing) {
+    return {
+      definitions: [],
+      headword: word,
+      ipa: "",
+      pronunciation: { word, accent, status: "missing", audioUrl: null, source: null }
+    };
+  }
+
+  const freePromise = lookupFreeDictionary(word, accent);
+  const merriamWasAttempted = Boolean(env.MERRIAM_WEBSTER_COLLEGIATE_KEY);
+  const merriamPromise =
+    merriamWasAttempted
+      ? lookupMerriamWebsterDictionary(word, env.MERRIAM_WEBSTER_COLLEGIATE_KEY!)
+      : Promise.resolve(null);
+  const [freeResult, merriamResult] = await Promise.allSettled([freePromise, merriamPromise]);
+  const free = freeResult.status === "fulfilled" ? freeResult.value : null;
+  const merriam = merriamResult.status === "fulfilled" ? merriamResult.value : null;
+  const merriamPronunciation = accent === "en-US" ? merriam?.pronunciation : null;
+  const audioUrl = merriamPronunciation?.audioUrl || free?.audioUrl || cached?.audioUrl || null;
+  const source = merriamPronunciation
+    ? "merriam-webster"
+    : free?.audioUrl
+      ? "dictionaryapi"
+      : cached?.source || null;
+  const definitions = merriam?.definitions || [];
+  const headword = merriam?.headword || word;
+  const authoritativeLookupSucceeded = merriamWasAttempted && merriamResult.status === "fulfilled";
+  const status = audioUrl || definitions.length ? "ready" : "missing";
+  if (status === "ready" || authoritativeLookupSucceeded) {
+    await env.DB.prepare(
+      `INSERT INTO pronunciation_cache(
+         id,normalized_word,accent,status,source,audio_url,dictionary_headword,entries_json,checked_at
+       ) VALUES (?,?,?,?,?,?,?,?,CURRENT_TIMESTAMP)
+       ON CONFLICT(normalized_word,accent) DO UPDATE SET
+         status=excluded.status,source=excluded.source,audio_url=excluded.audio_url,
+         dictionary_headword=excluded.dictionary_headword,entries_json=excluded.entries_json,
+         checked_at=CURRENT_TIMESTAMP`
+    )
+      .bind(
+        crypto.randomUUID(),
+        word,
+        accent,
+        status,
+        source,
+        audioUrl,
+        headword,
+        definitions.length ? JSON.stringify(definitions) : null
+      )
+      .run();
+  }
+  return {
+    definitions,
+    headword,
+    ipa: free?.ipa || "",
+    pronunciation: { word, accent, status: audioUrl ? "ready" : "missing", audioUrl, source }
+  };
+}
 
 api.get("/pronunciations/:word", async (c) => {
   try {
@@ -610,41 +743,94 @@ api.post("/lookup", async (c) => {
     const normalized = input.surface.toLowerCase().replace("’", "'").replace(/[^a-z'-]/g, "");
     const cacheKey = `${normalized}:${input.sentence.toLowerCase()}`;
     const cache = await c.env.DB.prepare(
-      `SELECT surface,lemma,ipa,meaning_zh AS meaningZh,sentence
+      `SELECT id,surface,lemma,ipa,meaning_zh AS meaningZh,sentence,
+        part_of_speech AS partOfSpeech,form_label AS formLabel,
+        definitions_zh_json AS definitionsZhJson
        FROM lookup_cache WHERE owner_email=? AND cache_key=?`
     )
       .bind(email, cacheKey)
-      .first<any>();
-    if (cache) {
-      return c.json({ ...cache, audioUrl: null });
-    }
+      .first<{
+        id: string;
+        surface: string;
+        lemma: string;
+        ipa: string;
+        meaningZh: string;
+        sentence: string;
+        partOfSpeech: string | null;
+        formLabel: string | null;
+        definitionsZhJson: string | null;
+      }>();
     const settings = await c.env.DB.prepare(
       "SELECT accent,monthly_budget_micro_usd AS budget FROM settings WHERE owner_email=?"
     )
       .bind(email)
       .first<{ accent: "en-US" | "en-GB"; budget: number }>();
-    if ((await currentSpend(c.env, email)) + 50_000 > Number(settings?.budget || 5_000_000)) {
+    const accent = settings?.accent || "en-US";
+    const cachedDefinitionsZh = parsedArray<string>(cache?.definitionsZhJson);
+    const hasExpandedCache = Boolean(cache?.partOfSpeech && cachedDefinitionsZh.length);
+    if (!hasExpandedCache && (await currentSpend(c.env, email)) + 50_000 > Number(settings?.budget || 5_000_000)) {
       throw new Error("本月 AI 预算不足，暂时不能查询新单词");
     }
-    const dictionaryPromise = lookupFreeDictionary(normalized, settings?.accent || "en-US");
-    const [result, initialDictionary] = await Promise.all([
-      structuredResponse<{ lemma: string; ipa: string; meaningZh: string }>(c.env, {
-        prompt: `Return the lemma, IPA, and a very concise Simplified Chinese meaning of this word in context.\nWORD: ${input.surface}\nCONTEXT: ${input.sentence}`,
-        schemaName: "word_lookup",
-        schema: lookupSchema,
-        model: "qwen3.5-flash",
-        maxTokens: 120
-      }),
-      dictionaryPromise
+    const analysisPromise = hasExpandedCache
+      ? Promise.resolve({
+          data: {
+            lemma: cache!.lemma,
+            ipa: cache!.ipa,
+            partOfSpeech: cache!.partOfSpeech!,
+            formLabel: cache!.formLabel || "",
+            definitionsZh: cachedDefinitionsZh
+          } satisfies LookupAnalysis,
+          inputTokens: 0,
+          outputTokens: 0
+        })
+      : structuredResponse<LookupAnalysis>(c.env, {
+          prompt:
+            "Analyze the selected English word for a bilingual learner's dictionary card. " +
+            "Return its dictionary lemma, IPA for the SELECTED SURFACE FORM, part of speech in this sentence, " +
+            "and up to four distinct concise Simplified Chinese common meanings. Put the meaning used in the " +
+            "sentence first, followed by other useful common meanings. formLabel must be an empty string when " +
+            "the selected form is an independent headword; for an inflected form, use concise English such as " +
+            "'past tense and past participle of ground'.\n" +
+            `SELECTED WORD: ${input.surface}\nSENTENCE: ${input.sentence}`,
+          schemaName: "dictionary_card_analysis",
+          schema: lookupSchema,
+          model: "qwen3.5-flash",
+          maxTokens: 400
+        });
+    const [analysisResult, surfaceDictionary] = await Promise.all([
+      analysisPromise,
+      loadDictionaryBundle(c.env, normalized, accent)
     ]);
-    const lemma = result.data.lemma.trim() || normalized;
-    const ipa = initialDictionary?.ipa || result.data.ipa;
-    const audioKey = null;
-    const id = crypto.randomUUID();
-    await c.env.DB.batch([
+    const analysis = analysisResult.data;
+    const lemma = analysis.lemma.trim().toLowerCase() || normalized;
+    const partOfSpeech = analysis.partOfSpeech.trim().toLowerCase();
+    const definitionsZh = analysis.definitionsZh.map((item) => item.trim()).filter(Boolean).slice(0, 4);
+    const hasMatchingSurfaceDefinition = surfaceDictionary.definitions.some((entry) =>
+      entry.partOfSpeech.toLowerCase().includes(partOfSpeech.split(" ")[0])
+    );
+    let lemmaDefinitions: DictionaryDefinitionGroup[] = [];
+    if (!hasMatchingSurfaceDefinition && lemma !== normalized) {
+      const lemmaDictionary = await loadDictionaryBundle(c.env, lemma, accent);
+      lemmaDefinitions = lemmaDictionary.definitions;
+    }
+    const definitionsEn = selectDictionaryDefinitions(
+      surfaceDictionary.definitions,
+      lemmaDefinitions,
+      partOfSpeech
+    );
+    const ipa = surfaceDictionary.ipa || analysis.ipa.trim() || cache?.ipa || "";
+    const id = cache?.id || crypto.randomUUID();
+    const meaningZh = definitionsZh[0] || cache?.meaningZh || "";
+    const writes = [
       c.env.DB.prepare(
-        `INSERT INTO lookup_cache(id,owner_email,cache_key,surface,lemma,ipa,meaning_zh,sentence,audio_r2_key)
-         VALUES (?,?,?,?,?,?,?,?,?)`
+        `INSERT INTO lookup_cache(
+           id,owner_email,cache_key,surface,lemma,ipa,meaning_zh,sentence,audio_r2_key,
+           part_of_speech,form_label,definitions_zh_json
+         ) VALUES (?,?,?,?,?,?,?,?,NULL,?,?,?)
+         ON CONFLICT(owner_email,cache_key) DO UPDATE SET
+           surface=excluded.surface,lemma=excluded.lemma,ipa=excluded.ipa,
+           meaning_zh=excluded.meaning_zh,part_of_speech=excluded.part_of_speech,
+           form_label=excluded.form_label,definitions_zh_json=excluded.definitions_zh_json`
       ).bind(
         id,
         email,
@@ -652,29 +838,41 @@ api.post("/lookup", async (c) => {
         input.surface,
         lemma,
         ipa,
-        result.data.meaningZh,
+        meaningZh,
         input.sentence,
-        audioKey
-      ),
-      c.env.DB.prepare(
-        `INSERT OR IGNORE INTO usage_ledger(id,owner_email,kind,amount_micro_usd,input_units,output_units,idempotency_key)
-         VALUES (?,?,'lookup',?,?,?,?)`
-      ).bind(
-        crypto.randomUUID(),
-        email,
-        result.inputTokens + result.outputTokens * 6,
-        result.inputTokens,
-        result.outputTokens,
-        `lookup:${id}`
+        partOfSpeech,
+        analysis.formLabel.trim() || null,
+        JSON.stringify(definitionsZh)
       )
-    ]);
+    ];
+    if (analysisResult.inputTokens || analysisResult.outputTokens) {
+      writes.push(
+        c.env.DB.prepare(
+          `INSERT OR IGNORE INTO usage_ledger(id,owner_email,kind,amount_micro_usd,input_units,output_units,idempotency_key)
+           VALUES (?,?,'lookup',?,?,?,?)`
+        ).bind(
+          crypto.randomUUID(),
+          email,
+          analysisResult.inputTokens + analysisResult.outputTokens * 6,
+          analysisResult.inputTokens,
+          analysisResult.outputTokens,
+          `lookup-card:${id}`
+        )
+      );
+    }
+    await c.env.DB.batch(writes);
     return c.json({
       surface: input.surface,
       lemma,
       ipa,
-      meaningZh: result.data.meaningZh,
+      partOfSpeech,
+      formLabel: analysis.formLabel.trim() || null,
+      meaningZh,
+      definitionsZh,
+      definitionsEn,
       sentence: input.sentence,
-      audioUrl: null
+      audioUrl: surfaceDictionary.pronunciation.audioUrl,
+      pronunciation: surfaceDictionary.pronunciation
     });
   } catch (error) {
     return jsonError(c, error);
@@ -720,9 +918,13 @@ api.get("/vocabulary", async (c) => {
   const mastered = c.req.query("mastered");
   const result = await c.env.DB.prepare(
     `SELECT v.id,v.article_id AS articleId,a.title AS articleTitle,v.surface,v.lemma,v.ipa,
-      v.meaning_zh AS meaningZh,v.sentence_snapshot AS sentence,v.mastered,v.created_at AS createdAt
+      v.meaning_zh AS meaningZh,v.sentence_snapshot AS sentence,v.mastered,v.created_at AS createdAt,
+      v.part_of_speech AS partOfSpeech,v.form_label AS formLabel,
+      v.definitions_zh_json AS definitionsZhJson,v.definitions_en_json AS definitionsEnJson
      FROM vocabulary v JOIN articles a ON a.id=v.article_id
-     WHERE v.owner_email=? AND (v.surface LIKE ? OR v.lemma LIKE ? OR v.meaning_zh LIKE ?)
+     WHERE v.owner_email=? AND (
+       v.surface LIKE ? OR v.lemma LIKE ? OR v.meaning_zh LIKE ? OR v.definitions_zh_json LIKE ?
+     )
        AND (?='' OR v.article_id=?)
        AND (? IS NULL OR v.mastered=CAST(? AS INTEGER))
      ORDER BY v.mastered,v.created_at DESC`
@@ -732,13 +934,23 @@ api.get("/vocabulary", async (c) => {
       search,
       search,
       search,
+      search,
       articleId,
       articleId,
       mastered ?? null,
       mastered ?? null
     )
     .all<any>();
-  return c.json(result.results.map((item) => ({ ...item, mastered: Boolean(item.mastered) })));
+  return c.json(
+    result.results.map((item) => ({
+      ...item,
+      mastered: Boolean(item.mastered),
+      definitionsZh: parsedArray<string>(item.definitionsZhJson).length
+        ? parsedArray<string>(item.definitionsZhJson)
+        : [item.meaningZh],
+      definitionsEn: parsedArray<DictionaryDefinitionGroup>(item.definitionsEnJson)
+    }))
+  );
 });
 
 api.post("/vocabulary", async (c) => {
@@ -750,7 +962,20 @@ api.post("/vocabulary", async (c) => {
         surface: z.string().min(1).max(80),
         lemma: z.string().min(1).max(80),
         ipa: z.string().max(100),
+        partOfSpeech: z.string().max(80).default(""),
+        formLabel: z.string().max(160).nullable().default(null),
         meaningZh: z.string().min(1).max(500),
+        definitionsZh: z.array(z.string().min(1).max(500)).min(1).max(4).optional(),
+        definitionsEn: z
+          .array(
+            z.object({
+              headword: z.string().max(80),
+              partOfSpeech: z.string().max(80),
+              senses: z.array(z.string().min(1).max(1000)).max(3)
+            })
+          )
+          .max(3)
+          .default([]),
         sentence: z.string().min(1).max(2000)
       })
       .parse(await c.req.json());
@@ -758,10 +983,14 @@ api.post("/vocabulary", async (c) => {
     if (!article) return c.json({ error: "文章不存在" }, 404);
     const id = crypto.randomUUID();
     await c.env.DB.prepare(
-      `INSERT INTO vocabulary(id,owner_email,article_id,sentence_id,surface,lemma,ipa,meaning_zh,sentence_snapshot)
-       VALUES (?,?,?,?,?,?,?,?,?)
+      `INSERT INTO vocabulary(
+         id,owner_email,article_id,sentence_id,surface,lemma,ipa,meaning_zh,sentence_snapshot,
+         part_of_speech,form_label,definitions_zh_json,definitions_en_json
+       ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
        ON CONFLICT(owner_email,article_id,lemma,sentence_snapshot)
-       DO UPDATE SET surface=excluded.surface,ipa=excluded.ipa,meaning_zh=excluded.meaning_zh`
+       DO UPDATE SET surface=excluded.surface,ipa=excluded.ipa,meaning_zh=excluded.meaning_zh,
+         part_of_speech=excluded.part_of_speech,form_label=excluded.form_label,
+         definitions_zh_json=excluded.definitions_zh_json,definitions_en_json=excluded.definitions_en_json`
     )
       .bind(
         id,
@@ -772,7 +1001,11 @@ api.post("/vocabulary", async (c) => {
         input.lemma,
         input.ipa,
         input.meaningZh,
-        input.sentence
+        input.sentence,
+        input.partOfSpeech,
+        input.formLabel,
+        JSON.stringify(input.definitionsZh?.length ? input.definitionsZh : [input.meaningZh]),
+        JSON.stringify(input.definitionsEn)
       )
       .run();
     return c.json({ id }, 201);

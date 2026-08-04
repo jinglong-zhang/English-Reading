@@ -1497,6 +1497,9 @@ a {
 .lookup-sheet {
   position: relative;
   width: min(100%, 600px);
+  max-height: min(86vh, 780px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
   padding: 18px 24px calc(25px + env(safe-area-inset-bottom));
   border-radius: 20px 20px 0 0;
   background: #fbf7ef;
@@ -1544,6 +1547,14 @@ a {
   font-family: var(--serif);
 }
 
+.lookup-form {
+  margin-top: 7px;
+  color: var(--muted);
+  font-size: 10px;
+  font-style: italic;
+  line-height: 1.35;
+}
+
 .pronounce {
   display: grid;
   width: 46px;
@@ -1587,6 +1598,66 @@ a {
   margin-top: 10px;
   color: var(--muted);
   font-size: 10px;
+}
+
+.lookup-definitions {
+  margin-top: 20px;
+  padding: 16px 18px;
+  border-left: 3px solid var(--accent);
+  background: #f0e9de;
+}
+
+.lookup-definitions h3 {
+  margin: 0 0 11px;
+  color: var(--muted);
+  font-size: 9px;
+  font-weight: 750;
+  letter-spacing: 0.08em;
+}
+
+.lookup-definitions ol {
+  margin: 0;
+  padding-left: 20px;
+}
+
+.lookup-definitions li {
+  margin-top: 7px;
+  line-height: 1.55;
+}
+
+.lookup-definitions li:first-child {
+  margin-top: 0;
+}
+
+.lookup-definitions-zh {
+  font-family: "Noto Serif SC", SimSun, serif;
+  font-size: 15px;
+}
+
+.lookup-definitions-en {
+  margin-bottom: 18px;
+  border-left-color: #77706a;
+  background: #f7f1e8;
+  font-family: var(--serif);
+  font-size: 13px;
+}
+
+.lookup-definitions-en section + section {
+  margin-top: 17px;
+  padding-top: 14px;
+  border-top: 1px solid var(--line);
+}
+
+.lookup-definitions-en h4 {
+  margin: 0 0 8px;
+  font-size: 15px;
+}
+
+.lookup-definitions-en h4 em {
+  margin-left: 5px;
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 400;
 }
 
 .vocabulary-credit {
@@ -1687,12 +1758,63 @@ a {
   font-size: 12px;
 }
 
+.vocab-form {
+  margin-top: 5px;
+  color: var(--muted);
+  font-size: 10px;
+  font-style: italic;
+}
+
 .vocab-meaning {
   display: block;
   margin: 16px 0 8px;
   font-family: "Noto Serif SC", SimSun, serif;
   font-size: 15px;
   font-weight: 600;
+}
+
+.vocab-meanings {
+  margin: 16px 0 10px;
+  padding-left: 20px;
+  font-family: "Noto Serif SC", SimSun, serif;
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.vocab-meanings li + li {
+  margin-top: 5px;
+}
+
+.vocab-english-definitions {
+  margin: 12px 0;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  background: #f5efe6;
+  font-family: var(--serif);
+  font-size: 12px;
+}
+
+.vocab-english-definitions summary {
+  color: var(--accent);
+  cursor: pointer;
+  font-family: var(--sans);
+  font-size: 10px;
+  font-weight: 700;
+}
+
+.vocab-english-definitions section {
+  margin-top: 12px;
+}
+
+.vocab-english-definitions strong em {
+  color: var(--muted);
+  font-size: 10px;
+  font-weight: 400;
+}
+
+.vocab-english-definitions ol {
+  margin: 7px 0 0;
+  padding-left: 18px;
 }
 
 .vocab-card p {

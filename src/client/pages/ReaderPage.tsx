@@ -22,7 +22,6 @@ import { useNavigate, useParams } from "react-router-dom";
 import type {
   ArticleDetail,
   LookupResult,
-  PronunciationResult,
   Sentence,
   Settings
 } from "../../shared/types";
@@ -79,8 +78,6 @@ export default function ReaderPage() {
   const [selected, setSelected] = useState<SelectedWord | null>(null);
   const [lookup, setLookup] = useState<LookupResult | null>(null);
   const [lookupBusy, setLookupBusy] = useState(false);
-  const [pronunciation, setPronunciation] = useState<PronunciationResult | null>(null);
-  const [pronunciationBusy, setPronunciationBusy] = useState(false);
   const [saved, setSaved] = useState(false);
   const [error, setError] = useState("");
   const audioRef = useRef<HTMLAudioElement>(null);
@@ -227,36 +224,20 @@ export default function ReaderPage() {
     stopPronunciation();
     setSelected({ surface, sentence });
     setLookup(null);
-    setPronunciation(null);
     setSaved(false);
     setLookupBusy(true);
-    setPronunciationBusy(true);
-    const accent = settings?.accent || "en-US";
-    void api<PronunciationResult>(
-      `/pronunciations/${encodeURIComponent(surface)}?accent=${encodeURIComponent(accent)}`
-    )
-      .then((result) => {
-        if (wordRequestRef.current !== requestId) return;
-        setPronunciation(result);
-        if (result.audioUrl && pronunciationAudioRef.current) {
-          pronunciationAudioRef.current.src = result.audioUrl;
-          pronunciationAudioRef.current.load();
-        }
-      })
-      .catch(() => {
-        if (wordRequestRef.current === requestId) {
-          setPronunciation({ word: surface, accent, status: "missing", audioUrl: null, source: null });
-        }
-      })
-      .finally(() => {
-        if (wordRequestRef.current === requestId) setPronunciationBusy(false);
-      });
     try {
       const result = await api<LookupResult>("/lookup", {
         method: "POST",
         body: JSON.stringify({ surface, sentence: sentence.sourceText })
       });
-      if (wordRequestRef.current === requestId) setLookup(result);
+      if (wordRequestRef.current === requestId) {
+        if (result.pronunciation.audioUrl && pronunciationAudioRef.current) {
+          pronunciationAudioRef.current.src = result.pronunciation.audioUrl;
+          pronunciationAudioRef.current.load();
+        }
+        setLookup(result);
+      }
     } catch (err) {
       if (wordRequestRef.current === requestId) {
         setError(err instanceof Error ? err.message : String(err));
@@ -286,13 +267,13 @@ export default function ReaderPage() {
   function pronounceLookup() {
     if (!lookup) return;
     const audio = pronunciationAudioRef.current;
-    if (pronunciation?.status === "ready" && pronunciation.audioUrl && audio) {
+    if (lookup.pronunciation.status === "ready" && lookup.pronunciation.audioUrl && audio) {
       audio.currentTime = 0;
       void audio.play().catch(() => setError("发音暂时无法播放，请稍后再试"));
       return;
     }
     if ((settings?.accent || "en-US") === "en-GB") {
-      speakEnglishWord(lookup.lemma, "en-GB");
+      speakEnglishWord(lookup.surface, "en-GB");
       return;
     }
     setError("这个词暂时没有可靠的美式词典录音");
@@ -595,24 +576,32 @@ export default function ReaderPage() {
               <>
                 <div className="lookup-word">
                   <div>
-                    <div className="eyebrow">WORD IN CONTEXT</div>
-                    <h2>{lookup.lemma}</h2>
+                    <div className="eyebrow">DICTIONARY</div>
+                    <h2>{lookup.surface}</h2>
                     <span>{lookup.ipa}</span>
+                    <div className="lookup-form">
+                      {lookup.partOfSpeech}
+                      {lookup.formLabel
+                        ? ` · ${lookup.formLabel}`
+                        : lookup.lemma.toLowerCase() !== lookup.surface.toLowerCase()
+                          ? ` · ${lookup.lemma}`
+                          : ""}
+                    </div>
                   </div>
                   <button
                     className="pronounce"
                     onClick={pronounceLookup}
                     disabled={
-                      pronunciationBusy ||
-                      (pronunciation?.status === "missing" &&
-                        (settings?.accent || "en-US") === "en-US")
+                      lookup.pronunciation.status === "missing" &&
+                      (settings?.accent || "en-US") === "en-US"
                     }
-                    aria-label={`播放 ${lookup.lemma} 的发音`}
+                    aria-label={`播放 ${lookup.surface} 的发音`}
                   >
-                    {pronunciationBusy ? <LoaderCircle className="spin" size={21} /> : <Volume2 size={21} />}
+                    <Volume2 size={21} />
                   </button>
                 </div>
-                {pronunciation?.source === "merriam-webster" && (
+                {(lookup.definitionsEn.length > 0 ||
+                  lookup.pronunciation.source === "merriam-webster") && (
                   <a
                     className="pronunciation-credit"
                     href="https://www.merriam-webster.com/"
@@ -625,18 +614,42 @@ export default function ReaderPage() {
                       height="50"
                       alt="Merriam-Webster"
                     />
-                    <span>Pronunciation from Merriam-Webster’s Collegiate® Dictionary</span>
+                    <span>
+                      {lookup.pronunciation.source === "merriam-webster"
+                        ? "Definitions and pronunciation from Merriam-Webster’s Collegiate® Dictionary"
+                        : "Definitions from Merriam-Webster’s Collegiate® Dictionary"}
+                    </span>
                   </a>
                 )}
-                {!pronunciationBusy &&
-                  pronunciation?.status === "missing" &&
+                {lookup.pronunciation.status === "missing" &&
                   (settings?.accent || "en-US") === "en-US" && (
                     <div className="pronunciation-missing">暂无可靠的美式词典录音</div>
                   )}
-                <div className="lookup-meaning">
-                  <span>本句释义</span>
-                  <strong>{lookup.meaningZh}</strong>
+                <div className="lookup-definitions lookup-definitions-zh">
+                  <h3>中文释义</h3>
+                  <ol>
+                    {lookup.definitionsZh.map((definition) => (
+                      <li key={definition}>{definition}</li>
+                    ))}
+                  </ol>
                 </div>
+                {lookup.definitionsEn.length > 0 && (
+                  <div className="lookup-definitions lookup-definitions-en">
+                    <h3>韦氏释义</h3>
+                    {lookup.definitionsEn.map((entry) => (
+                      <section key={`${entry.headword}:${entry.partOfSpeech}`}>
+                        <h4>
+                          {entry.headword} <em>{entry.partOfSpeech}</em>
+                        </h4>
+                        <ol>
+                          {entry.senses.map((sense) => (
+                            <li key={sense}>{sense}</li>
+                          ))}
+                        </ol>
+                      </section>
+                    ))}
+                  </div>
+                )}
                 <button className="button primary wide" onClick={saveWord} disabled={saved}>
                   {saved ? <Check size={18} /> : <BookmarkPlus size={18} />}
                   {saved ? "已加入生词本" : "加入生词本"}

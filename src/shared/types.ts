@@ -72,9 +72,20 @@ export interface LookupResult {
   surface: string;
   lemma: string;
   ipa: string;
+  partOfSpeech: string;
+  formLabel: string | null;
   meaningZh: string;
+  definitionsZh: string[];
+  definitionsEn: DictionaryDefinitionGroup[];
   sentence: string;
   audioUrl: string | null;
+  pronunciation: PronunciationResult;
+}
+
+export interface DictionaryDefinitionGroup {
+  headword: string;
+  partOfSpeech: string;
+  senses: string[];
 }
 
 export interface PronunciationResult {

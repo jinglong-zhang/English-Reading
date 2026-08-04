@@ -11,6 +11,36 @@ export type PronunciationLookup = {
   source: PronunciationSource;
 };
 
+export type DictionaryDefinitionGroup = {
+  headword: string;
+  partOfSpeech: string;
+  senses: string[];
+};
+
+export type MerriamWebsterDictionaryResult = {
+  headword: string;
+  definitions: DictionaryDefinitionGroup[];
+  pronunciation: PronunciationLookup | null;
+};
+
+export function selectDictionaryDefinitions(
+  surfaceDefinitions: DictionaryDefinitionGroup[],
+  lemmaDefinitions: DictionaryDefinitionGroup[],
+  partOfSpeech: string
+) {
+  const normalizedPart = partOfSpeech.toLowerCase().split(/\s+/)[0];
+  const matching = surfaceDefinitions.filter((entry) =>
+    entry.partOfSpeech.toLowerCase().includes(normalizedPart)
+  );
+  if (matching.length) {
+    return [
+      ...matching,
+      ...surfaceDefinitions.filter((entry) => !matching.includes(entry))
+    ].slice(0, 3);
+  }
+  return (lemmaDefinitions.length ? lemmaDefinitions : surfaceDefinitions).slice(0, 3);
+}
+
 type DictionaryEntry = {
   word?: string;
   phonetic?: string;
@@ -61,8 +91,10 @@ export async function lookupFreeDictionary(
 
 type MerriamWebsterEntry = {
   meta?: { id?: string; stems?: string[] };
-  hwi?: { prs?: Array<{ sound?: { audio?: string } }> };
+  hwi?: { hw?: string; prs?: Array<{ sound?: { audio?: string } }> };
   vrs?: Array<{ prs?: Array<{ sound?: { audio?: string } }> }>;
+  fl?: string;
+  shortdef?: string[];
 };
 
 export function merriamWebsterAudioUrl(audio: string) {
@@ -104,14 +136,69 @@ export function parseMerriamWebsterPronunciation(
   }
 }
 
-export async function lookupMerriamWebsterPronunciation(
+export function cleanMerriamWebsterText(value: string) {
+  return value
+    .replace(/\{(?:sx|d_link|a_link|i_link|et_link)\|([^|}]+)(?:\|[^}]*)?\}/g, "$1")
+    .replace(/\{(?:it|sc|sup|inf|phrase|qword|wi|gloss|parahw)\}|\{\/(?:it|sc|sup|inf|phrase|qword|wi|gloss|parahw)\}/g, "")
+    .replace(/\{bc\}/g, "")
+    .replace(/\{[^}]+\}/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+export function parseMerriamWebsterDictionary(
+  payload: unknown,
+  requestedWord: string
+): MerriamWebsterDictionaryResult | null {
+  if (!Array.isArray(payload)) return null;
+  const normalized = requestedWord.toLowerCase();
+  const entries = payload
+    .filter((item): item is MerriamWebsterEntry => typeof item === "object" && item !== null)
+    .sort((left, right) => score(right) - score(left));
+  const definitions: DictionaryDefinitionGroup[] = [];
+  const seen = new Set<string>();
+  for (const entry of entries) {
+    const headword = cleanMerriamWebsterText(entry.hwi?.hw || entry.meta?.id?.split(":")[0] || "")
+      .replace(/\*/g, "");
+    const partOfSpeech = entry.fl?.trim() || "";
+    const senses = (entry.shortdef || []).map(cleanMerriamWebsterText).filter(Boolean).slice(0, 3);
+    const key = `${headword}:${partOfSpeech}`;
+    if (!headword || !senses.length || seen.has(key)) continue;
+    seen.add(key);
+    definitions.push({ headword, partOfSpeech, senses });
+    if (definitions.length === 3) break;
+  }
+  const pronunciation = parseMerriamWebsterPronunciation(payload, requestedWord);
+  if (!definitions.length && !pronunciation) return null;
+  return {
+    headword: definitions[0]?.headword || requestedWord,
+    definitions,
+    pronunciation
+  };
+
+  function score(entry: MerriamWebsterEntry) {
+    const id = entry.meta?.id?.split(":")[0].toLowerCase();
+    if (id === normalized) return 2;
+    if (entry.meta?.stems?.some((stem) => stem.toLowerCase() === normalized)) return 1;
+    return 0;
+  }
+}
+
+export async function lookupMerriamWebsterDictionary(
   word: string,
   apiKey: string
-): Promise<PronunciationLookup | null> {
+): Promise<MerriamWebsterDictionaryResult | null> {
   const response = await fetch(
     `https://www.dictionaryapi.com/api/v3/references/collegiate/json/${encodeURIComponent(word)}?key=${encodeURIComponent(apiKey)}`,
     { signal: AbortSignal.timeout(1500) }
   );
-  if (!response.ok) throw new Error(`Merriam-Webster pronunciation lookup failed (${response.status})`);
-  return parseMerriamWebsterPronunciation(await response.json(), word);
+  if (!response.ok) throw new Error(`Merriam-Webster dictionary lookup failed (${response.status})`);
+  return parseMerriamWebsterDictionary(await response.json(), word);
+}
+
+export async function lookupMerriamWebsterPronunciation(
+  word: string,
+  apiKey: string
+): Promise<PronunciationLookup | null> {
+  return (await lookupMerriamWebsterDictionary(word, apiKey))?.pronunciation || null;
 }

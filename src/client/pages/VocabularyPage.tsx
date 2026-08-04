@@ -1,6 +1,6 @@
 import { BookMarked, Check, LoaderCircle, RotateCcw, Search, Trash2, Volume2 } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { PronunciationResult, Settings } from "../../shared/types";
+import type { DictionaryDefinitionGroup, PronunciationResult, Settings } from "../../shared/types";
 import { api } from "../api";
 import { EmptyState, Loading, Notice, PageTitle } from "../components";
 import { speakEnglishWord } from "../speech";
@@ -13,6 +13,10 @@ type VocabItem = {
   lemma: string;
   ipa: string;
   meaningZh: string;
+  partOfSpeech: string | null;
+  formLabel: string | null;
+  definitionsZh: string[];
+  definitionsEn: DictionaryDefinitionGroup[];
   sentence: string;
   mastered: boolean;
   createdAt: string;
@@ -55,7 +59,7 @@ export default function VocabularyPage() {
 
   useEffect(() => {
     let cancelled = false;
-    const words = [...new Set(items.map((item) => item.lemma.toLowerCase()))];
+    const words = [...new Set(items.map((item) => item.surface.toLowerCase()))];
     let cursor = 0;
     async function worker() {
       while (!cancelled && cursor < words.length) {
@@ -77,7 +81,7 @@ export default function VocabularyPage() {
   }, [accent, items]);
 
   function pronounce(item: VocabItem) {
-    const result = pronunciations[item.lemma.toLowerCase()];
+    const result = pronunciations[item.surface.toLowerCase()];
     const audio = pronunciationAudioRef.current;
     if (result?.status === "ready" && result.audioUrl && audio) {
       if (audio.src !== result.audioUrl) audio.src = result.audioUrl;
@@ -85,7 +89,7 @@ export default function VocabularyPage() {
       void audio.play().catch(() => setError("发音暂时无法播放，请稍后再试"));
       return;
     }
-    if (accent === "en-GB") speakEnglishWord(item.lemma, "en-GB");
+    if (accent === "en-GB") speakEnglishWord(item.surface, "en-GB");
     else setError("这个词暂时没有可靠的美式词典录音");
   }
 
@@ -129,23 +133,50 @@ export default function VocabularyPage() {
             <article className={`vocab-card ${item.mastered ? "mastered" : ""}`} key={item.id}>
               <header>
                 <div>
-                  <h3>{item.lemma}</h3>
+                  <h3>{item.surface}</h3>
                   <span>{item.ipa}</span>
+                  {(item.partOfSpeech || item.formLabel) && (
+                    <div className="vocab-form">
+                      {item.partOfSpeech}
+                      {item.formLabel ? ` · ${item.formLabel}` : ""}
+                    </div>
+                  )}
                 </div>
                 <button
                   className="pronounce small"
                   onClick={() => pronounce(item)}
-                  disabled={!pronunciations[item.lemma.toLowerCase()]}
+                  disabled={!pronunciations[item.surface.toLowerCase()]}
                   aria-label="播放发音"
                 >
-                  {pronunciations[item.lemma.toLowerCase()] ? (
+                  {pronunciations[item.surface.toLowerCase()] ? (
                     <Volume2 size={18} />
                   ) : (
                     <LoaderCircle className="spin" size={18} />
                   )}
                 </button>
               </header>
-              <strong className="vocab-meaning">{item.meaningZh}</strong>
+              <ol className="vocab-meanings">
+                {(item.definitionsZh.length ? item.definitionsZh : [item.meaningZh]).map((definition) => (
+                  <li key={definition}>{definition}</li>
+                ))}
+              </ol>
+              {item.definitionsEn.length > 0 && (
+                <details className="vocab-english-definitions">
+                  <summary>查看韦氏英文释义</summary>
+                  {item.definitionsEn.map((entry) => (
+                    <section key={`${entry.headword}:${entry.partOfSpeech}`}>
+                      <strong>
+                        {entry.headword} <em>{entry.partOfSpeech}</em>
+                      </strong>
+                      <ol>
+                        {entry.senses.map((sense) => (
+                          <li key={sense}>{sense}</li>
+                        ))}
+                      </ol>
+                    </section>
+                  ))}
+                </details>
+              )}
               <p>{item.sentence}</p>
               <div className="vocab-source">《{item.articleTitle}》</div>
               <footer>
@@ -167,7 +198,8 @@ export default function VocabularyPage() {
           action={<BookMarked size={22} />}
         />
       )}
-      {Object.values(pronunciations).some((item) => item.source === "merriam-webster") && (
+      {(Object.values(pronunciations).some((item) => item.source === "merriam-webster") ||
+        items.some((item) => item.definitionsEn.length > 0)) && (
         <a
           className="pronunciation-credit vocabulary-credit"
           href="https://www.merriam-webster.com/"
@@ -180,7 +212,7 @@ export default function VocabularyPage() {
             height="50"
             alt="Merriam-Webster"
           />
-          <span>Pronunciation from Merriam-Webster’s Collegiate® Dictionary</span>
+          <span>Definitions and pronunciation from Merriam-Webster’s Collegiate® Dictionary</span>
         </a>
       )}
       <audio ref={pronunciationAudioRef} preload="auto" />

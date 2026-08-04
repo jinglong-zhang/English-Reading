@@ -210,8 +210,10 @@ Aiden/逐句 WAV，不要把旧文章当回归样例或批量重配。
 文本和 OCR 通过百炼 OpenAI 兼容接口调用；美式 TTS 使用 CosyVoice HTTP SSE 接口，读取完整
 MP3 URL 与词级时间戳。英式 `Neil` 暂时保留旧多模态逐句接口兼容路径。
 
-查词链路于 2026-08-03 再次优化：`qwen3.5-flash` 只生成简短的中文语境义、词形和 IPA，输出限制
-为 120 tokens；同时并行调用免费的 Dictionary API，等待上限 900 ms，不再因词形变化串行进行
+查词链路使用 `qwen3.5-flash` 并行生成词形、词性、原词 IPA 和最多四个常见中文义项，相关语境义
+排在首位；同时调用 Merriam-Webster 取得英文 `shortdef` 与录音，并以 Dictionary API 补充 IPA/音频。
+正常词条并行完成后一次显示，不再先出现释义、稍后插入来源行；仅词形语境与韦氏结果不匹配时补查 lemma。
+免费的 Dictionary API 等待上限 900 ms，不再因词形变化串行进行
 第二次请求。新增独立 glossary Queue：文章翻译完成后预先为每句较长的实词生成本句中文义并写入
 `lookup_cache`，正常阅读点击直接命中 D1，不再实时等待 AI。glossary 失败不影响文章 `ready`。
 单词发音在阅读页和生词本共用 `pronunciation_cache`：美音优先使用 Merriam-Webster's
@@ -494,14 +496,18 @@ npx wrangler deployments status
 - 页面一直显示旧 UI：iOS PWA Service Worker 缓存；彻底关闭 PWA/Safari 再打开，必要时删除主屏幕图标后重新添加。
 - `workers.dev` 在公司电脑 TLS 失败：本地 DNS/代理可能错误解析；手机端此前可以访问。公网正确地址仍由 Cloudflare 部署输出为准。
 
-## 17. 单词发音（2026-08-04 更新）
+## 17. 双语词典与单词发音（2026-08-04 更新）
 
 - 美式单词发音不再使用 Safari `speechSynthesis`。它与 iOS 翻译 App 的原生高质量语音并非同一
   条链路，并且 Web Speech 可能在系统语音列表尚未加载时退回机械的默认音色。
 - 美音优先使用 Merriam-Webster's Collegiate® Dictionary 的权威录音，API key 只保存在
   `MERRIAM_WEBSTER_COLLEGIATE_KEY` Worker Secret。实测 `stillness` 返回官方录音 `still001`。
-- 查词释义与发音元数据并行请求；录音 URL 写入 `pronunciation_cache` 后跨文章、跨语境复用，
-  客户端提前预载，点击喇叭即可播放。只缓存 URL，不把 Merriam-Webster 音频复制进 D1。
+- `POST /api/lookup` 聚合中文义项、韦氏英文精简义项、词形信息和发音；标题与发音始终使用点击到的
+  原词，lemma 仅作为 `past tense and past participle of ground` 一类词形说明。
+- 韦氏词条与录音 URL 写入扩展后的 `pronunciation_cache` 跨语境复用；中文义项仍按原词和句子写入
+  `lookup_cache`。只缓存 URL 和结构化词条，不把 Merriam-Webster 音频复制进 D1。
+- 生词本保存结构化中英文义项；中文义项默认展开，韦氏英文释义默认折叠。旧生词继续回退到原有
+  `meaning_zh`，不会因迁移丢失。
 - Merriam-Webster 没有录音时，仅接受 Dictionary API 中明确标注口音的录音。美音若两者都缺失，
   明确提示“暂无可靠的美式词典录音”，不再静默退回系统合成音；英音暂保留系统语音作为末级降级。
 - Merriam-Webster 非商业 API 限制为每个 key 每天 1000 次，并要求展示官方标志；当前个人单用户用量
