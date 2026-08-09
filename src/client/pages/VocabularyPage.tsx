@@ -30,7 +30,11 @@ export default function VocabularyPage() {
   const [error, setError] = useState("");
   const [accent, setAccent] = useState<"en-US" | "en-GB">("en-US");
   const [pronunciations, setPronunciations] = useState<Record<string, PronunciationResult>>({});
+  const [pronunciationLoading, setPronunciationLoading] = useState<string | null>(null);
+  const [pronunciationPlaying, setPronunciationPlaying] = useState<string | null>(null);
   const pronunciationAudioRef = useRef<HTMLAudioElement>(null);
+  const pronunciationPlayRequestRef = useRef(0);
+  const requestedPronunciationRef = useRef<string | null>(null);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -81,12 +85,32 @@ export default function VocabularyPage() {
   }, [accent, items]);
 
   function pronounce(item: VocabItem) {
+    const word = item.surface.toLowerCase();
     const result = pronunciations[item.surface.toLowerCase()];
     const audio = pronunciationAudioRef.current;
     if (result?.status === "ready" && result.audioUrl && audio) {
+      const requestId = ++pronunciationPlayRequestRef.current;
+      requestedPronunciationRef.current = word;
       if (audio.src !== result.audioUrl) audio.src = result.audioUrl;
-      audio.currentTime = 0;
-      void audio.play().catch(() => setError("发音暂时无法播放，请稍后再试"));
+      setError("");
+      setPronunciationLoading(word);
+      setPronunciationPlaying(null);
+      audio.pause();
+      try {
+        audio.currentTime = 0;
+      } catch {
+        // play() will begin at the start once metadata is available.
+      }
+      void audio.play().then(() => {
+        if (pronunciationPlayRequestRef.current !== requestId) return;
+        setPronunciationLoading(null);
+        setPronunciationPlaying(word);
+      }).catch((playError: DOMException) => {
+        if (pronunciationPlayRequestRef.current !== requestId || playError.name === "AbortError") return;
+        setPronunciationLoading(null);
+        setPronunciationPlaying(null);
+        setError("发音暂时无法播放，请再点一次喇叭");
+      });
       return;
     }
     if (accent === "en-GB") speakEnglishWord(item.surface, "en-GB");
@@ -143,12 +167,14 @@ export default function VocabularyPage() {
                   )}
                 </div>
                 <button
-                  className="pronounce small"
+                  className={`pronounce small ${pronunciationPlaying === item.surface.toLowerCase() ? "playing" : ""}`}
                   onClick={() => pronounce(item)}
                   disabled={!pronunciations[item.surface.toLowerCase()]}
                   aria-label="播放发音"
                 >
-                  {pronunciations[item.surface.toLowerCase()] ? (
+                  {pronunciationLoading === item.surface.toLowerCase() ? (
+                    <LoaderCircle className="spin" size={18} />
+                  ) : pronunciations[item.surface.toLowerCase()] ? (
                     <Volume2 size={18} />
                   ) : (
                     <LoaderCircle className="spin" size={18} />
@@ -212,10 +238,46 @@ export default function VocabularyPage() {
             height="50"
             alt="Merriam-Webster"
           />
-          <span>Definitions and pronunciation from Merriam-Webster’s Collegiate® Dictionary</span>
+          <span>
+            {Object.values(pronunciations).some((item) => item.source === "merriam-webster")
+              ? "Definitions and pronunciation from Merriam-Webster’s Collegiate® Dictionary"
+              : "Definitions from Merriam-Webster’s Collegiate® Dictionary"}
+          </span>
         </a>
       )}
-      <audio ref={pronunciationAudioRef} preload="auto" />
+      {Object.values(pronunciations).some((item) => item.source === "youdao") && (
+        <a
+          className="pronunciation-provider vocabulary-provider"
+          href="https://ai.youdao.com/new/product-tts.s"
+          target="_blank"
+          rel="noreferrer"
+        >
+          单词发音由有道智云“有小道”提供
+        </a>
+      )}
+      <audio
+        ref={pronunciationAudioRef}
+        preload="auto"
+        onWaiting={() => {
+          if (requestedPronunciationRef.current) {
+            setPronunciationLoading(requestedPronunciationRef.current);
+          }
+        }}
+        onPlaying={() => {
+          setPronunciationLoading(null);
+          setPronunciationPlaying(requestedPronunciationRef.current);
+        }}
+        onPause={() => setPronunciationPlaying(null)}
+        onEnded={() => {
+          setPronunciationLoading(null);
+          setPronunciationPlaying(null);
+        }}
+        onError={() => {
+          setPronunciationLoading(null);
+          setPronunciationPlaying(null);
+          setError("发音加载失败，请再点一次喇叭");
+        }}
+      />
     </div>
   );
 }

@@ -13,7 +13,9 @@ type PreparedPage = {
   rotation: number;
 };
 
-const MAX_BYTES = 25 * 1024 * 1024;
+const MAX_SOURCE_BYTES = 25 * 1024 * 1024;
+const MAX_PAGE_BYTES = 10 * 1024 * 1024;
+const TARGET_IMAGE_BYTES = 2 * 1024 * 1024;
 const MAX_PAGES = 30;
 
 type PositionedText = {
@@ -89,7 +91,8 @@ async function renderPdf(file: File, onProgress: (message: string) => void): Pro
     );
     const text = extractPageText(positioned, page.getViewport({ scale: 1 }).width);
     const englishChars = (text.match(/[A-Za-z]/g) || []).length;
-    if (englishChars >= 200) {
+    const hasUsableTextLayer = englishChars >= 200;
+    if (hasUsableTextLayer && number !== 1) {
       pages.push({
         id: crypto.randomUUID(),
         name: `第 ${number} 页`,
@@ -116,8 +119,8 @@ async function renderPdf(file: File, onProgress: (message: string) => void): Pro
     );
     pages.push({
       id: crypto.randomUUID(),
-      name: `第 ${number} 页（扫描）`,
-      extractedText: "",
+      name: hasUsableTextLayer ? `第 ${number} 页` : `第 ${number} 页（扫描）`,
+      extractedText: hasUsableTextLayer ? text : "",
       blob,
       preview: URL.createObjectURL(blob),
       rotation: 0
@@ -126,12 +129,57 @@ async function renderPdf(file: File, onProgress: (message: string) => void): Pro
   return pages;
 }
 
-async function prepareImages(files: File[]): Promise<PreparedPage[]> {
+async function canvasToJpeg(canvas: HTMLCanvasElement, quality: number) {
+  return new Promise<Blob>((resolve, reject) =>
+    canvas.toBlob(
+      (result) => (result ? resolve(result) : reject(new Error("无法压缩图片"))),
+      "image/jpeg",
+      quality
+    )
+  );
+}
+
+async function optimizeImage(file: File) {
+  const { heicTo, isHeic } = await import("heic-to");
+  const heic = await isHeic(file).catch(() => false);
+  const input = heic ? await heicTo({ blob: file, type: "image/jpeg", quality: 0.86 }) : file;
+  const bitmap = await createImageBitmap(input);
+  try {
+    let width = bitmap.width;
+    let height = bitmap.height;
+    const initialScale = Math.min(1, 1800 / width);
+    width = Math.max(1, Math.round(width * initialScale));
+    height = Math.max(1, Math.round(height * initialScale));
+    let quality = 0.86;
+    let result: Blob | null = null;
+    for (let attempt = 0; attempt < 6; attempt += 1) {
+      const canvas = window.document.createElement("canvas");
+      canvas.width = width;
+      canvas.height = height;
+      const context = canvas.getContext("2d");
+      if (!context) throw new Error("无法处理图片");
+      context.fillStyle = "#fff";
+      context.fillRect(0, 0, width, height);
+      context.drawImage(bitmap, 0, 0, width, height);
+      result = await canvasToJpeg(canvas, quality);
+      if (result.size <= TARGET_IMAGE_BYTES) break;
+      quality = Math.max(0.62, quality - 0.07);
+      width = Math.max(1, Math.round(width * 0.85));
+      height = Math.max(1, Math.round(height * 0.85));
+    }
+    if (!result || result.size > MAX_PAGE_BYTES) throw new Error(`图片 ${file.name} 压缩后仍超过 10 MiB`);
+    return result;
+  } finally {
+    bitmap.close();
+  }
+}
+
+async function prepareImages(files: File[], onProgress: (message: string) => void): Promise<PreparedPage[]> {
   const pages: PreparedPage[] = [];
-  for (const file of files) {
-    const { heicTo, isHeic } = await import("heic-to");
-    const heic = await isHeic(file).catch(() => false);
-    const blob = heic ? await heicTo({ blob: file, type: "image/jpeg", quality: 0.86 }) : file;
+  for (let index = 0; index < files.length; index += 1) {
+    const file = files[index];
+    onProgress(`正在优化第 ${index + 1}/${files.length} 张图片…`);
+    const blob = await optimizeImage(file);
     pages.push({
       id: crypto.randomUUID(),
       name: file.name,
@@ -154,37 +202,34 @@ export default function ImportPage() {
     setError("");
     const selected = [...files];
     if (selected.length > MAX_PAGES) return setError(`一次最多选择 ${MAX_PAGES} 张图片`);
-    const rawSize = selected.reduce((sum, file) => sum + file.size, 0);
-    if (rawSize > MAX_BYTES) return setError("原始文件总计不能超过 25 MiB");
     try {
       let prepared: PreparedPage[];
       if (selected.length === 1 && selected[0].type === "application/pdf") {
+        if (selected[0].size > MAX_SOURCE_BYTES) throw new Error("单个 PDF 不能超过 25 MiB");
         setBusy("正在读取 PDF…");
         prepared = await renderPdf(selected[0], setBusy);
+        await submit(selected[0], selected[0].name, prepared);
       } else {
         if (selected.some((file) => !file.type.startsWith("image/") && !/\.hei[cf]$/i.test(file.name))) {
           throw new Error(`请只选择一份 PDF，或选择 1–${MAX_PAGES} 张图片`);
         }
-        setBusy("正在准备图片…");
-        prepared = await prepareImages(selected);
+        prepared = await prepareImages(selected, setBusy);
+        await submit(prepared[0].blob!, selected[0].name, prepared);
       }
-      await submit(selected[0], prepared);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
       setBusy("");
     }
   }
 
-  async function submit(sourceFile: File, pages: PreparedPage[]) {
-    const totalSize = sourceFile.size + pages.reduce((sum, page) => sum + (page.blob?.size || 0), 0);
-    if (totalSize > MAX_BYTES) throw new Error("原文件和待识别页面总计不能超过 25 MiB");
+  async function submit(sourceFile: Blob, originalFilename: string, pages: PreparedPage[]) {
     setError("");
     setBusy("正在建立文章…");
     const created = await api<{ id: string }>("/imports", {
       method: "POST",
       body: JSON.stringify({
         title: "未命名外刊",
-        originalFilename: sourceFile.name,
+        originalFilename,
         size: sourceFile.size
       })
     });

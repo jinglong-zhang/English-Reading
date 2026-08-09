@@ -1,7 +1,7 @@
 import type { MessageBatch } from "@cloudflare/workers-types";
 import type { QueueMessage } from "../shared/types";
 import type { Env } from "./env";
-import { createSpeech, recognizeImage, structuredResponse } from "./ai";
+import { createSpeech, recognizeImage, recognizeSourceChineseTitle, structuredResponse } from "./ai";
 import { createArticleNarration, type NarrationSentence } from "./articleNarration";
 import { buildArticleAudioTrack } from "./audioTrack";
 import {
@@ -12,6 +12,7 @@ import {
 } from "./budget";
 import { deleteObjects, getObject, putObject } from "./objectStore";
 import { loadDictionaryBundle } from "./dictionaryCache";
+import { cleanSourceChineseTitle } from "./sourceTitle";
 
 const PAGE_PROCESSING_CONCURRENCY = 3;
 const GLOSSARY_WORD_LIMIT = 120;
@@ -23,9 +24,10 @@ const extractionSchema = {
   additionalProperties: false,
   properties: {
     title: { type: "string" },
+    sourceTitleZh: { type: "string" },
     paragraphs: { type: "array", items: { type: "string" } }
   },
-  required: ["title", "paragraphs"]
+  required: ["title", "sourceTitleZh", "paragraphs"]
 };
 
 const translationSchema = {
@@ -204,6 +206,7 @@ async function extract(env: Env, message: QueueMessage) {
 
   const processPage = async (page: (typeof pages.results)[number]) => {
     let pageText = page.extracted_text?.trim() || "";
+    let visualSourceTitleZh = "";
     if (!pageText && page.r2_key) {
       const object = await getObject(env, page.r2_key);
       if (!object) throw new Error(`第 ${page.position + 1} 页文件不存在`);
@@ -219,10 +222,25 @@ async function extract(env: Env, message: QueueMessage) {
         ocr.inputTokens,
         ocr.outputTokens
       );
+    } else if (page.position === 0 && page.r2_key) {
+      const object = await getObject(env, page.r2_key);
+      if (!object) throw new Error("首页文件不存在");
+      const titleOcr = await recognizeSourceChineseTitle(env, object.body, page.mime_type);
+      visualSourceTitleZh = cleanSourceChineseTitle(titleOcr.titleZh);
+      await recordUsage(
+        env,
+        message.ownerEmail,
+        message.articleId,
+        "text",
+        titleOcr.inputTokens + titleOcr.outputTokens * 4,
+        `ocr-title:${message.articleId}:${page.id}`,
+        titleOcr.inputTokens,
+        titleOcr.outputTokens
+      );
     }
     if (!pageText) throw new Error(`第 ${page.position + 1} 页没有可识别的文字`);
-    const prompt = `Clean and reconstruct the English magazine page below. Remove headers, footers, page numbers, vocabulary lists and captions unrelated to the article. Repair line-break hyphenation and preserve paragraph order. When LEFT/RIGHT column labels exist, use the English column as the source article and do not mix the Chinese translation into it. Return the likely article title only on the first page and body paragraphs.\n\nPAGE TEXT:\n${pageText}`;
-    const result = await structuredResponse<{ title: string; paragraphs: string[] }>(env, {
+    const prompt = `Clean and reconstruct the English magazine page below. Remove headers, footers, page numbers, vocabulary lists and captions unrelated to the article. Repair line-break hyphenation and preserve paragraph order. When LEFT/RIGHT column labels exist, use the English column as the source article and do not mix the Chinese translation into it. Return the likely English article title only on the first page and body paragraphs. For sourceTitleZh, copy the Chinese article headline VERBATIM only when it is visibly present in PAGE TEXT (especially after [CHINESE HEADLINE] or as a prominent Chinese headline paired with the English title). Never translate, paraphrase or invent sourceTitleZh; return an empty string when the source has no Chinese headline.\n\nPAGE TEXT:\n${pageText}`;
+    const result = await structuredResponse<{ title: string; sourceTitleZh: string; paragraphs: string[] }>(env, {
       prompt,
       schemaName: "article_page_extraction",
       schema: extractionSchema
@@ -239,11 +257,12 @@ async function extract(env: Env, message: QueueMessage) {
     );
     return {
       title: result.data.title.trim(),
+      sourceTitleZh: visualSourceTitleZh || cleanSourceChineseTitle(result.data.sourceTitleZh),
       paragraphs: cleanParagraphs(result.data.paragraphs)
     };
   };
 
-  const processedPages: Array<{ title: string; paragraphs: string[] }> = [];
+  const processedPages: Array<{ title: string; sourceTitleZh: string; paragraphs: string[] }> = [];
   for (let index = 0; index < pages.results.length; index += PAGE_PROCESSING_CONCURRENCY) {
     processedPages.push(
       ...(await Promise.all(
@@ -252,6 +271,7 @@ async function extract(env: Env, message: QueueMessage) {
     );
   }
   const title = processedPages.find((page) => page.title)?.title || "";
+  const sourceTitleZh = processedPages.find((page) => page.sourceTitleZh)?.sourceTitleZh || "";
   const allParagraphs = processedPages.flatMap((page) => page.paragraphs);
 
   if (!allParagraphs.length) throw new Error("没有识别到可用的英文正文");
@@ -263,8 +283,12 @@ async function extract(env: Env, message: QueueMessage) {
       ).bind(crypto.randomUUID(), message.articleId, index, text)
     ),
     env.DB.prepare(
-      "UPDATE articles SET title=CASE WHEN title='未命名外刊' THEN ? ELSE title END,status='queued',error_message=NULL,updated_at=CURRENT_TIMESTAMP WHERE id=?"
-    ).bind(title || "未命名外刊", message.articleId),
+      `UPDATE articles
+       SET title=CASE WHEN title='未命名外刊' THEN ? ELSE title END,
+           title_zh=CASE WHEN ? <> '' THEN ? ELSE title_zh END,
+           status='queued',error_message=NULL,updated_at=CURRENT_TIMESTAMP
+       WHERE id=?`
+    ).bind(title || "未命名外刊", sourceTitleZh, sourceTitleZh, message.articleId),
     env.DB.prepare(
       "INSERT OR IGNORE INTO jobs(id,article_id,step,item_id,status) VALUES (?,?, 'translate','', 'queued')"
     ).bind(`${message.articleId}:translate:`, message.articleId)

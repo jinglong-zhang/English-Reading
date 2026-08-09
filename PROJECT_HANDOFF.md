@@ -1,6 +1,6 @@
 # The Daily Margin：开发与交接文档
 
-最后更新：2026-08-04（Asia/Shanghai）
+最后更新：2026-08-05（Asia/Shanghai）
 
 回归测试约定：涉及查词预热的真实数据验证只使用最新的 9 页、95 句文章
 `4c605d62-d71e-46b2-91fb-20fbc2cd16e8`；配音时间轴回归仍可使用 3 页、27 句文章
@@ -13,7 +13,8 @@
 当前线上版本已经可以：
 
 - 导入单份 PDF，或 1–30 张 JPG/PNG/HEIC 图片。
-- 限制单次原文件与待识别页面合计不超过 25 MiB。
+- PDF 原文件上限 25 MiB；图片导入不再按手机原图总大小限制，浏览器会先缩放为最宽
+  1800 px 并压缩为 JPEG（目标每页不超过 2 MiB），再逐页上传；服务端单页硬上限 10 MiB。
 - 在浏览器中使用 PDF.js 提取文字型 PDF。
 - 对文字不足的扫描页或封面渲染 JPEG，并使用百炼 Qwen OCR。
 - 自动识别标题、清理页眉页脚、恢复英文段落。
@@ -225,9 +226,10 @@ MP3 URL 与词级时间戳。英式 `Neil` 暂时保留旧多模态逐句接口�
 60–100 个、硬上限 120 个，再为所有对应句子生成完整中文义项、词性和词形信息，同时预取韦氏
 英文义项与录音缓存。
 正常阅读点击直接命中 D1 和共享词典缓存，不再实时等待 AI；glossary 失败不影响文章 `ready`。
-单词发音在阅读页和生词本共用 `pronunciation_cache`：美音优先使用 Merriam-Webster's
-Collegiate® Dictionary 权威录音，再回退到 Dictionary API 中明确标记口音的录音；缺少可靠美音
-时不再使用设备系统语音。英音暂保留系统语音末级降级。Obsidian 仅用于整篇外刊朗读。
+单词发音在阅读页和生词本统一使用有道智云音色：美音为 `youxiaodao`（有小道），英音为
+`youyingying`。服务端始终提交点击到的原词并代理 MP3；有道临时失败时，才从共享
+`pronunciation_cache` 选择 Merriam-Webster 或 Dictionary API 中与原词精确匹配的录音。
+不再使用设备系统美音，Obsidian 仅用于整篇外刊朗读。
 结果不显示例句。欧路官方 OpenAPI 只开放生词本、笔记和
 语音评分等能力，没有返回词义/音标/发音的正式查词 API，因此未采用网页抓取方案。
 
@@ -256,6 +258,8 @@ uploading → extracting → queued → translating → voicing → ready
 
 - 页面已有足够文字时，直接使用浏览器提取结果。
 - 无文字页面读取 D1 中的图片并调用 `qwen3.5-ocr`。
+- 图片 OCR 会单独标记并逐字保留原刊中文标题。PDF 首页即使已有可用文字层也会额外上传页面图，
+  以识别嵌在封面图片中的中文标题；正文仍优先使用 PDF 文字层。
 - 每页调用文本模型清理版面。
 - 页面清理按最多 3 页并行执行，结果仍按原页顺序合并；17 页样例原先串行约需 7 分钟。
 - PDF 双栏内容会由客户端标记英文左栏和中文右栏，服务端提示词只保留英文正文。
@@ -263,6 +267,8 @@ uploading → extracting → queued → translating → voicing → ready
 
 ### Translate
 
+- 原图或 PDF 中识别到的中文标题直接写入 `articles.title_zh`，不得改写，并跳过标题机翻；只有
+  原始页面没有中文标题时才调用 Qwen Flash 翻译英文标题。
 - 每批最多 4 个段落。
 - 每批结果立即写入 D1。
 - 模型漏掉某个 ID 时，自动对该段单独补译。
@@ -333,7 +339,7 @@ uploading → extracting → queued → translating → voicing → ready
 - `file_objects`
 - `file_chunks`
 
-因为没有 R2，PDF、页面图片和音频被拆成 512 KiB BLOB，写入 `file_chunks`；元数据写入 `file_objects`。数据库字段仍沿用 `original_r2_key`、`r2_key`、`audio_r2_key` 旧命名，但它们目前表示 D1 object key，不代表 R2。
+因为没有 R2，PDF、页面图片和音频被拆成 512 KiB BLOB，写入 `file_chunks`；元数据写入 `file_objects`。数据库字段仍沿用 `original_r2_key`、`r2_key`、`audio_r2_key` 旧命名，但它们目前表示 D1 object key，不代表 R2。多图导入时客户端先压缩再写入 D1，避免手机原图体积直接消耗数据库容量。
 
 删除文章时，应先删除这些 object keys，再删除 article；其余关系数据由外键级联清理。
 
@@ -513,18 +519,32 @@ npx wrangler deployments status
 
 ## 17. 双语词典与单词发音（2026-08-04 更新）
 
+- 2026-08-05 起，单词发音改用有道智云正式 TTS API 的 `youxiaodao`（有小道，英文美式
+  发音）；英式设置使用 `youyingying`。始终合成点击到的原词，因此 `fans`、`audiences` 等屈折
+  形式不会因权威词典缺少单独录音而禁用播放。
+- 有道鉴权使用 Worker Secrets `YOUDAO_APP_ID` 和 `YOUDAO_APP_SECRET`，不得写入仓库或下发到
+  浏览器。阅读页打开查词卡时会预加载同源代理 MP3，生词本在点按时加载。
+- 遵守有道智云条款，不在 D1 持久缓存其音频，代理响应使用 `Cache-Control: no-store`；同一已打开
+  卡片仍可从 HTMLAudioElement 内存中重复播放。
+- iOS 连续点按同一发音时，客户端会先暂停当前音频、归零再播放，并用请求序号忽略前一次
+  `play()` 的过期异步结果。喇叭触控区为阅读页 54px、生词本 42px，按下、加载和播放均有可见反馈，
+  便于区分“没有点中”和“已点中但仍在加载”。
+- 有道请求临时失败时，仅回退到 Merriam-Webster 或 Dictionary API 中与原词精确匹配的录音；
+  Merriam-Webster 继续负责英文释义与署名，不再决定美式发音按钮是否可用。
+
 - 美式单词发音不再使用 Safari `speechSynthesis`。它与 iOS 翻译 App 的原生高质量语音并非同一
   条链路，并且 Web Speech 可能在系统语音列表尚未加载时退回机械的默认音色。
-- 美音优先使用 Merriam-Webster's Collegiate® Dictionary 的权威录音，API key 只保存在
-  `MERRIAM_WEBSTER_COLLEGIATE_KEY` Worker Secret。实测 `stillness` 返回官方录音 `still001`。
+- Merriam-Webster's Collegiate® Dictionary 的权威录音现在只作为有道临时故障时的备援；API key
+  只保存在 `MERRIAM_WEBSTER_COLLEGIATE_KEY` Worker Secret。实测 `stillness` 返回官方录音
+  `still001`。
 - `POST /api/lookup` 聚合中文义项、韦氏英文精简义项、词形信息和发音；标题与发音始终使用点击到的
   原词，lemma 仅作为 `past tense and past participle of ground` 一类词形说明。
 - 韦氏词条与录音 URL 写入扩展后的 `pronunciation_cache` 跨语境复用；中文义项仍按原词和句子写入
   `lookup_cache`。只缓存 URL 和结构化词条，不把 Merriam-Webster 音频复制进 D1。
 - 生词本保存结构化中英文义项；中文义项默认展开，韦氏英文释义默认折叠。旧生词继续回退到原有
   `meaning_zh`，不会因迁移丢失。
-- Merriam-Webster 没有录音时，仅接受 Dictionary API 中明确标注口音的录音。美音若两者都缺失，
-  明确提示“暂无可靠的美式词典录音”，不再静默退回系统合成音；英音暂保留系统语音作为末级降级。
+- 有道不可用时，仅接受 Merriam-Webster 或 Dictionary API 中与点击原词精确匹配、口音明确的录音；
+  不把 lemma 录音冒充屈折形式，也不静默退回设备系统美音。
 - Merriam-Webster 非商业 API 限制为每个 key 每天 1000 次，并要求展示官方标志；当前个人单用户用量
   远低于限制。确定无录音的结果缓存 30 天，供应商临时失败不写负缓存。
 

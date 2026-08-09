@@ -79,12 +79,15 @@ export default function ReaderPage() {
   const [selected, setSelected] = useState<SelectedWord | null>(null);
   const [lookup, setLookup] = useState<LookupResult | null>(null);
   const [lookupBusy, setLookupBusy] = useState(false);
+  const [pronunciationLoading, setPronunciationLoading] = useState(false);
+  const [pronunciationPlaying, setPronunciationPlaying] = useState(false);
   const [saved, setSaved] = useState(false);
   const [error, setError] = useState("");
   const audioRef = useRef<HTMLAudioElement>(null);
   const pronunciationAudioRef = useRef<HTMLAudioElement>(null);
   const wordRequestRef = useRef(0);
   const playRequestRef = useRef(0);
+  const pronunciationPlayRequestRef = useRef(0);
   const playModeRef = useRef<"continuous" | "single">("continuous");
   const singleSentenceRef = useRef<number | null>(null);
   const sentenceRefs = useRef(new Map<string, HTMLElement>());
@@ -95,8 +98,11 @@ export default function ReaderPage() {
   );
 
   const stopPronunciation = useCallback(() => {
+    pronunciationPlayRequestRef.current += 1;
     window.speechSynthesis.cancel();
     pronunciationAudioRef.current?.pause();
+    setPronunciationLoading(false);
+    setPronunciationPlaying(false);
   }, []);
 
   useEffect(() => stopPronunciation, [stopPronunciation]);
@@ -269,8 +275,26 @@ export default function ReaderPage() {
     if (!lookup) return;
     const audio = pronunciationAudioRef.current;
     if (lookup.pronunciation.status === "ready" && lookup.pronunciation.audioUrl && audio) {
-      audio.currentTime = 0;
-      void audio.play().catch(() => setError("发音暂时无法播放，请稍后再试"));
+      const requestId = ++pronunciationPlayRequestRef.current;
+      setError("");
+      setPronunciationLoading(true);
+      setPronunciationPlaying(false);
+      audio.pause();
+      try {
+        audio.currentTime = 0;
+      } catch {
+        // play() will begin at the start once metadata is available.
+      }
+      void audio.play().then(() => {
+        if (pronunciationPlayRequestRef.current !== requestId) return;
+        setPronunciationLoading(false);
+        setPronunciationPlaying(true);
+      }).catch((playError: DOMException) => {
+        if (pronunciationPlayRequestRef.current !== requestId || playError.name === "AbortError") return;
+        setPronunciationLoading(false);
+        setPronunciationPlaying(false);
+        setError("发音暂时无法播放，请再点一次喇叭");
+      });
       return;
     }
     if ((settings?.accent || "en-US") === "en-GB") {
@@ -520,7 +544,25 @@ export default function ReaderPage() {
           setPlaying(false);
         }}
       />
-      <audio ref={pronunciationAudioRef} preload="auto" />
+      <audio
+        ref={pronunciationAudioRef}
+        preload="auto"
+        onWaiting={() => setPronunciationLoading(true)}
+        onPlaying={() => {
+          setPronunciationLoading(false);
+          setPronunciationPlaying(true);
+        }}
+        onPause={() => setPronunciationPlaying(false)}
+        onEnded={() => {
+          setPronunciationLoading(false);
+          setPronunciationPlaying(false);
+        }}
+        onError={() => {
+          setPronunciationLoading(false);
+          setPronunciationPlaying(false);
+          setError("发音加载失败，请再点一次喇叭");
+        }}
+      />
       {narrationControlsVisible && (
         <div className="audio-dock">
           <button
@@ -606,7 +648,7 @@ export default function ReaderPage() {
                     </div>
                   </div>
                   <button
-                    className="pronounce"
+                    className={`pronounce ${pronunciationPlaying ? "playing" : ""}`}
                     onClick={pronounceLookup}
                     disabled={
                       lookup.pronunciation.status === "missing" &&
@@ -614,7 +656,7 @@ export default function ReaderPage() {
                     }
                     aria-label={`播放 ${lookup.surface} 的发音`}
                   >
-                    <Volume2 size={21} />
+                    {pronunciationLoading ? <LoaderCircle className="spin" size={21} /> : <Volume2 size={21} />}
                   </button>
                 </div>
                 {(lookup.definitionsEn.length > 0 ||
@@ -644,6 +686,16 @@ export default function ReaderPage() {
                   (settings?.accent || "en-US") === "en-US" && (
                     <div className="pronunciation-missing">暂无可靠的美式词典录音</div>
                   )}
+                {lookup.pronunciation.source === "youdao" && (
+                  <a
+                    className="pronunciation-provider"
+                    href="https://ai.youdao.com/new/product-tts.s"
+                    target="_blank"
+                    rel="noreferrer"
+                  >
+                    单词发音由有道智云“有小道”提供
+                  </a>
+                )}
                 <div className="lookup-definitions lookup-definitions-zh">
                   <h3>中文释义</h3>
                   <ol>

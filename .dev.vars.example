@@ -1,6 +1,8 @@
 BAILIAN_API_KEY=sk-your-key
 APP_PASSWORD=choose-a-long-personal-password
 MERRIAM_WEBSTER_COLLEGIATE_KEY=your-collegiate-dictionary-key
+YOUDAO_APP_ID=your-youdao-application-id
+YOUDAO_APP_SECRET=your-youdao-application-secret
 ENVIRONMENT=development
 DEV_AUTH_EMAIL=reader@example.com
 BAILIAN_COMPATIBLE_BASE_URL=https://dashscope.aliyuncs.com/compatible-mode/v1

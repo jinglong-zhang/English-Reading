@@ -14,6 +14,7 @@ import { currentSpend, estimateArticleMicroUsd, recordUsage, reserveBudget, shan
 import { structuredResponse } from "./ai";
 import { selectDictionaryDefinitions, selectDictionaryPronunciation } from "./dictionary";
 import { loadDictionaryBundle, parsedArray } from "./dictionaryCache";
+import { synthesizeYoudaoPronunciation } from "./youdaoTts";
 import { computeStreak } from "./stats";
 import { deleteObjects, getObject, getObjectRange, putObject } from "./objectStore";
 
@@ -572,8 +573,11 @@ api.get("/pronunciations/:word", async (c) => {
     const word = c.req.param("word").toLowerCase().replace("’", "'").replace(/[^a-z'-]/g, "");
     if (!word || word.length > 80) return c.json({ error: "单词格式无效" }, 400);
     const accent = z.enum(["en-US", "en-GB"]).catch("en-US").parse(c.req.query("accent"));
-    const dictionary = await loadDictionaryBundle(c.env, word, accent);
-    const result = selectDictionaryPronunciation(dictionary.pronunciations, word, "");
+    const hasYoudao = Boolean(c.env.YOUDAO_APP_ID && c.env.YOUDAO_APP_SECRET);
+    const dictionary = hasYoudao ? null : await loadDictionaryBundle(c.env, word, accent);
+    const result = hasYoudao
+      ? { source: "youdao" as const, audioUrl: `/api/pronunciations/${encodeURIComponent(word)}/audio?accent=${encodeURIComponent(accent)}` }
+      : selectDictionaryPronunciation(dictionary!.pronunciations, word, "");
     return c.json({
       word,
       accent,
@@ -583,6 +587,37 @@ api.get("/pronunciations/:word", async (c) => {
     });
   } catch (error) {
     return jsonError(c, error);
+  }
+});
+
+api.get("/pronunciations/:word/audio", async (c) => {
+  const word = c.req.param("word").toLowerCase().replace("’", "'").replace(/[^a-z'-]/g, "");
+  if (!word || word.length > 80) return c.json({ error: "单词格式无效" }, 400);
+  const accent = z.enum(["en-US", "en-GB"]).catch("en-US").parse(c.req.query("accent"));
+  try {
+    const upstream = await synthesizeYoudaoPronunciation(c.env, word, accent);
+    return new Response(upstream.body, {
+      headers: {
+        "Cache-Control": "no-store",
+        "Content-Type": upstream.headers.get("Content-Type") || "audio/mpeg"
+      }
+    });
+  } catch (youdaoError) {
+    try {
+      const dictionary = await loadDictionaryBundle(c.env, word, accent);
+      const fallback = selectDictionaryPronunciation(dictionary.pronunciations, word, "");
+      if (!fallback) throw youdaoError;
+      const upstream = await fetch(fallback.audioUrl);
+      if (!upstream.ok || !upstream.body) throw youdaoError;
+      return new Response(upstream.body, {
+        headers: {
+          "Cache-Control": "no-store",
+          "Content-Type": upstream.headers.get("Content-Type") || "audio/mpeg"
+        }
+      });
+    } catch {
+      return jsonError(c, youdaoError);
+    }
   }
 });
 
@@ -673,11 +708,16 @@ api.post("/lookup", async (c) => {
       lemmaDefinitions,
       partOfSpeech
     );
-    const selectedPronunciation = selectDictionaryPronunciation(
-      surfaceDictionary.pronunciations,
-      normalized,
-      partOfSpeech
-    );
+    const selectedPronunciation = c.env.YOUDAO_APP_ID && c.env.YOUDAO_APP_SECRET
+      ? {
+          source: "youdao" as const,
+          audioUrl: `/api/pronunciations/${encodeURIComponent(normalized)}/audio?accent=${encodeURIComponent(accent)}`
+        }
+      : selectDictionaryPronunciation(
+          surfaceDictionary.pronunciations,
+          normalized,
+          partOfSpeech
+        );
     const pronunciation: PronunciationResult = {
       word: normalized,
       accent,

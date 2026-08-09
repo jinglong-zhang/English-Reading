@@ -126,7 +126,7 @@ export async function recognizeImage(
             {
               type: "text",
               text:
-                "Extract all visible English article text in reading order. Preserve paragraph breaks. Ignore page numbers, repeated headers and footers. If Chinese parallel translation is present, label it separately after the English text."
+                "Extract all visible English article text in reading order and preserve paragraph breaks. Also preserve visible Chinese text. If the page visibly contains a Chinese article headline, transcribe it verbatim on its own line immediately after the marker [CHINESE HEADLINE]; never translate or rewrite it. Put other Chinese parallel translation after the marker [CHINESE TRANSLATION]. Ignore page numbers, repeated headers and footers."
             }
           ]
         }
@@ -140,6 +140,49 @@ export async function recognizeImage(
   const payload = await response.json<any>();
   return {
     text: messageText(payload),
+    inputTokens: Number(payload.usage?.prompt_tokens || payload.usage?.input_tokens || 0),
+    outputTokens: Number(payload.usage?.completion_tokens || payload.usage?.output_tokens || 0)
+  };
+}
+
+export async function recognizeSourceChineseTitle(
+  env: Env,
+  bytes: ArrayBuffer,
+  mimeType: string
+): Promise<{ titleZh: string; inputTokens: number; outputTokens: number }> {
+  const response = await fetch(compatibleUrl(env, "/chat/completions"), {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${env.BAILIAN_API_KEY}`,
+      "Content-Type": "application/json"
+    },
+    body: JSON.stringify({
+      model: env.BAILIAN_OCR_MODEL || "qwen3.5-ocr",
+      messages: [
+        {
+          role: "user",
+          content: [
+            {
+              type: "image_url",
+              image_url: { url: `data:${mimeType};base64,${arrayBufferToBase64(bytes)}` }
+            },
+            {
+              type: "text",
+              text:
+                "If this page visibly contains a Chinese headline for the main English article, transcribe that Chinese headline verbatim. Do not translate, rewrite, explain, or include labels. If there is no Chinese article headline, return exactly [NONE]."
+            }
+          ]
+        }
+      ]
+    })
+  });
+  if (!response.ok) {
+    throw new Error(`百炼中文标题识别失败 (${response.status}): ${await errorDetail(response)}`);
+  }
+  const payload = await response.json<any>();
+  const value = messageText(payload).trim();
+  return {
+    titleZh: value === "[NONE]" ? "" : value,
     inputTokens: Number(payload.usage?.prompt_tokens || payload.usage?.input_tokens || 0),
     outputTokens: Number(payload.usage?.completion_tokens || payload.usage?.output_tokens || 0)
   };

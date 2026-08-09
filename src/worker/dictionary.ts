@@ -4,7 +4,7 @@ export type DictionaryResult = {
   audioUrl: string | null;
 };
 
-export type PronunciationSource = "merriam-webster" | "dictionaryapi";
+export type PronunciationSource = "merriam-webster" | "dictionaryapi" | "youdao";
 
 export type PronunciationLookup = {
   audioUrl: string;

@@ -1570,18 +1570,31 @@ a {
 
 .pronounce {
   display: grid;
-  width: 46px;
-  height: 46px;
+  width: 54px;
+  height: 54px;
   place-items: center;
   border: 0;
   border-radius: 50%;
   color: var(--accent);
   background: #efe3d4;
+  cursor: pointer;
+  touch-action: manipulation;
+  transition: transform 100ms ease, box-shadow 160ms ease, background-color 160ms ease;
+  -webkit-tap-highlight-color: transparent;
 }
 
 .pronounce.small {
-  width: 36px;
-  height: 36px;
+  width: 42px;
+  height: 42px;
+}
+
+.pronounce:active {
+  transform: scale(0.9);
+}
+
+.pronounce.playing {
+  box-shadow: 0 0 0 4px rgb(164 42 47 / 14%);
+  background: #ead6c7;
 }
 
 .pronounce:disabled {
@@ -1611,6 +1624,19 @@ a {
   margin-top: 10px;
   color: var(--muted);
   font-size: 10px;
+}
+
+.pronunciation-provider {
+  display: block;
+  width: fit-content;
+  margin-top: 10px;
+  color: var(--muted);
+  font-size: 9px;
+  text-decoration: none;
+}
+
+.vocabulary-provider {
+  margin-top: 18px;
 }
 
 .lookup-definitions {

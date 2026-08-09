@@ -94,7 +94,7 @@ export interface PronunciationResult {
   accent: "en-US" | "en-GB";
   status: "ready" | "missing";
   audioUrl: string | null;
-  source: "merriam-webster" | "dictionaryapi" | null;
+  source: "merriam-webster" | "dictionaryapi" | "youdao" | null;
 }
 
 export interface DashboardData {
