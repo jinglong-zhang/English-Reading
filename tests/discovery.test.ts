@@ -136,6 +136,40 @@ describe("discovery feeds", () => {
       .toBe("https://ourworldindata.org/cdn-cgi/imagedelivery/example/w=1350");
   });
 
+  it("keeps OWID grapher chart snapshots whose alt is only the chart title", () => {
+    const byUuid = "https://ourworldindata.org/grapher/by-uuid/019f6f3e-9a7e-720e-b961-38b0c8c23b38.png";
+    // Grapher 快照的 alt 只有标题、URL 不含通用关键词，旧逻辑会误删。
+    expect(shouldKeepFigure("our-world-in-data", {
+      sourceUrl: byUuid,
+      altText: "Countries with an elected parliament and government",
+      caption: ""
+    })).toBe(true);
+    // by-uuid 导出支持 imWidth 高清参数。
+    expect(normalizeFigureUrl(byUuid, "https://ourworldindata.org/the-rise-of-electoral-democracy"))
+      .toBe(`${byUuid}?imWidth=1350`);
+  });
+
+  it("strips query params from OWID slug grapher PNGs, which reject any params", () => {
+    const slug = "https://ourworldindata.org/grapher/population-peak-status.png";
+    // slug 版 PNG 只接受无参请求；带 imWidth/country/tab 会返回 500，且 &amp; 实体会污染参数。
+    expect(shouldKeepFigure("our-world-in-data", {
+      sourceUrl: `${slug}?tab=chart&country=ESP~KOR~JPN`,
+      altText: "Share of countries past peak population",
+      caption: ""
+    })).toBe(true);
+    expect(normalizeFigureUrl(`${slug}?tab=chart&country=ESP~KOR~JPN&mapSelect=ESP`, "https://ourworldindata.org/peak"))
+      .toBe(slug);
+    expect(normalizeFigureUrl(`${slug}?imWidth=1350`, "https://ourworldindata.org/peak")).toBe(slug);
+  });
+
+  it("still rejects OWID decorative images even under the grapher host", () => {
+    expect(shouldKeepFigure("our-world-in-data", {
+      sourceUrl: "https://ourworldindata.org/uploads/2026/08/author-avatar.png",
+      altText: "Portrait of the author",
+      caption: "Headshot"
+    })).toBe(false);
+  });
+
   it("rejects non-HTTPS figure URLs", () => {
     expect(() => normalizeFigureUrl("http://ourworldindata.org/chart.png", "https://ourworldindata.org/article"))
       .toThrow("HTTPS");

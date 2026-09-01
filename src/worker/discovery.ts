@@ -367,9 +367,21 @@ const visualContentPattern =
 const decorativeImagePattern =
   /\b(?:logo|avatar|portrait|headshot|profile photo|thumbnail|featured image|social icon|advertisement|sponsor)\b/i;
 
+export function isOwidGrapherUrl(sourceUrl: string) {
+  try {
+    const url = new URL(sourceUrl);
+    return url.hostname.endsWith("ourworldindata.org") && /\/grapher\//.test(url.pathname);
+  } catch {
+    return false;
+  }
+}
+
 export function shouldKeepFigure(_sourceKey: string, figure: Pick<DiscoveryFigureCandidate, "sourceUrl" | "altText" | "caption">) {
   const description = `${figure.altText} ${figure.caption}`.trim();
   if (!figure.sourceUrl || decorativeImagePattern.test(description)) return false;
+  // OWID Grapher 图片本身就是数据图表（静态 PNG 快照），标题式 alt 和 by-uuid URL
+  // 命不中通用关键词，需按来源直接保留。
+  if (isOwidGrapherUrl(figure.sourceUrl)) return true;
   return visualContentPattern.test(`${description} ${figure.sourceUrl}`);
 }
 
@@ -377,7 +389,17 @@ export function normalizeFigureUrl(rawUrl: string, articleUrl: string) {
   const url = new URL(rawUrl, articleUrl);
   if (url.protocol !== "https:") throw new Error("图表地址必须使用 HTTPS");
   if (url.hostname.endsWith("ourworldindata.org")) {
-    url.pathname = url.pathname.replace(/\/w=\d+(?=\/|$)/, "/w=1350");
+    if (/\/grapher\/by-uuid\//.test(url.pathname)) {
+      // by-uuid 静态快照支持 imWidth 高清导出；默认 850px 在高分屏偏糊。
+      url.search = "";
+      url.searchParams.set("imWidth", "1350");
+    } else if (/\/grapher\//.test(url.pathname)) {
+      // slug 版 PNG 导出只接受无参请求；带交互态参数（含 imWidth、country、tab）会返回 500，
+      // 因此丢弃全部查询串，取图表默认视图；同时清掉 &amp; 实体导致的脏参数。
+      url.search = "";
+    } else {
+      url.pathname = url.pathname.replace(/\/w=\d+(?=\/|$)/, "/w=1350");
+    }
   }
   return url.toString();
 }
@@ -443,10 +465,14 @@ async function collectArticleContent(response: Response, config: SourceConfig, a
   const filteredParagraphs = paragraphs.filter((value) =>
     !/^(Share|Read more|Sign up|Subscribe|Support our work|Related stories)/i.test(value)
   );
+  const seenUrls = new Set<string>();
   const normalizedFigures = figures.flatMap((figure) => {
     try {
       const candidate = { ...figure, sourceUrl: normalizeFigureUrl(figure.sourceUrl, articleUrl) };
-      return shouldKeepFigure(config.key, candidate) ? [candidate] : [];
+      if (!shouldKeepFigure(config.key, candidate) || seenUrls.has(candidate.sourceUrl)) return [];
+      // 归一化后同一图表的多种交互态会折叠为同一 URL（如 OWID slug 图去参后重复），只保留首次出现。
+      seenUrls.add(candidate.sourceUrl);
+      return [candidate];
     } catch {
       return [];
     }
