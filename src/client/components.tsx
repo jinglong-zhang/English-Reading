@@ -5,8 +5,10 @@ import {
   Clock3,
   FileText,
   LoaderCircle,
-  RotateCcw
+  RotateCcw,
+  Trash2
 } from "lucide-react";
+import { useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import type { ArticleStatus, ArticleSummary } from "../shared/types";
 import { formatDate } from "./api";
@@ -138,6 +140,105 @@ export function ArticleCard({
         </button>
       )}
     </article>
+  );
+}
+
+const DELETE_ACTION_WIDTH = 88;
+
+export function SwipeableArticleCard({
+  article,
+  onRetry,
+  onDelete,
+  deleting = false
+}: {
+  article: ArticleSummary;
+  onRetry?: (id: string) => void;
+  onDelete: (id: string, title: string) => boolean | Promise<boolean>;
+  deleting?: boolean;
+}) {
+  const [open, setOpen] = useState(false);
+  const [dragOffset, setDragOffset] = useState<number | null>(null);
+  const gesture = useRef({
+    active: false,
+    horizontal: false,
+    startX: 0,
+    startY: 0,
+    base: 0,
+    offset: 0,
+    moved: false
+  });
+
+  const offset = dragOffset ?? (open ? -DELETE_ACTION_WIDTH : 0);
+
+  function finishGesture() {
+    if (!gesture.current.active) return;
+    const nextOffset = gesture.current.offset;
+    setOpen(nextOffset < -DELETE_ACTION_WIDTH / 2);
+    setDragOffset(null);
+    gesture.current.active = false;
+  }
+
+  return (
+    <div className={`swipe-card-shell${open ? " is-open" : ""}`}>
+      <button
+        type="button"
+        className="swipe-delete-action"
+        aria-label={`删除《${article.title}》`}
+        disabled={deleting}
+        onFocus={() => setOpen(true)}
+        onClick={async () => {
+          const deleted = await onDelete(article.id, article.title);
+          if (!deleted) setOpen(false);
+        }}
+      >
+        {deleting ? <LoaderCircle className="spin" size={20} /> : <Trash2 size={20} />}
+        <span>{deleting ? "删除中" : "删除"}</span>
+      </button>
+      <div
+        className={`swipe-card-foreground${dragOffset !== null ? " is-dragging" : ""}`}
+        style={{ transform: `translateX(${offset}px)` }}
+        onPointerDown={(event) => {
+          if (event.pointerType === "mouse" && event.button !== 0) return;
+          gesture.current = {
+            active: true,
+            horizontal: false,
+            startX: event.clientX,
+            startY: event.clientY,
+            base: open ? -DELETE_ACTION_WIDTH : 0,
+            offset: open ? -DELETE_ACTION_WIDTH : 0,
+            moved: false
+          };
+        }}
+        onPointerMove={(event) => {
+          const current = gesture.current;
+          if (!current.active) return;
+          const deltaX = event.clientX - current.startX;
+          const deltaY = event.clientY - current.startY;
+          if (!current.horizontal) {
+            if (Math.abs(deltaY) > Math.abs(deltaX)) return;
+            if (Math.abs(deltaX) < 6) return;
+            current.horizontal = true;
+            event.currentTarget.setPointerCapture(event.pointerId);
+          }
+          current.moved = current.moved || Math.abs(deltaX) > 8;
+          const next = Math.max(-DELETE_ACTION_WIDTH, Math.min(0, current.base + deltaX));
+          current.offset = next;
+          setDragOffset(next);
+        }}
+        onPointerUp={finishGesture}
+        onPointerCancel={finishGesture}
+        onClickCapture={(event) => {
+          if (gesture.current.moved || open) {
+            event.preventDefault();
+            event.stopPropagation();
+            setOpen(false);
+            gesture.current.moved = false;
+          }
+        }}
+      >
+        <ArticleCard article={article} onRetry={onRetry} />
+      </div>
+    </div>
   );
 }
 

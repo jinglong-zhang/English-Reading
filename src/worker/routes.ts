@@ -2,12 +2,16 @@ import { Hono } from "hono";
 import { z } from "zod";
 import type {
   ArticleDetail,
+  ArticleFigure,
   ArticleSummary,
+  DiscoveryResponse,
+  DiscoveryTopic,
   DictionaryDefinitionGroup,
   Paragraph,
   PronunciationResult,
   Settings
 } from "../shared/types";
+import { DISCOVERY_TOPICS } from "../shared/types";
 import type { AppBindings } from "./auth";
 import { authenticate } from "./auth";
 import { currentSpend, estimateArticleMicroUsd, recordUsage, reserveBudget, shanghaiDate } from "./budget";
@@ -17,6 +21,7 @@ import { loadDictionaryBundle, parsedArray } from "./dictionaryCache";
 import { synthesizeYoudaoPronunciation } from "./youdaoTts";
 import { computeStreak } from "./stats";
 import { deleteObjects, getObject, getObjectRange, putObject } from "./objectStore";
+import { extractDiscoveryArticle, queueFigureBackfill, syncDiscovery } from "./discovery";
 
 export const api = new Hono<AppBindings>();
 api.use("*", authenticate);
@@ -51,10 +56,18 @@ async function getArticleDetail(
     .first<ArticleSummary>();
   if (!article) return null;
   const metadata = await env.DB.prepare(
-    "SELECT original_filename AS originalFilename,audio_track_key AS audioTrackKey FROM articles WHERE id=?"
+    `SELECT original_filename AS originalFilename,audio_track_key AS audioTrackKey,
+       source_url AS sourceUrl,source_author AS sourceAuthor,source_license AS sourceLicense
+     FROM articles WHERE id=?`
   )
     .bind(id)
-    .first<{ originalFilename: string | null; audioTrackKey: string | null }>();
+    .first<{
+      originalFilename: string | null;
+      audioTrackKey: string | null;
+      sourceUrl: string | null;
+      sourceAuthor: string | null;
+      sourceLicense: string | null;
+    }>();
   const paragraphs = await env.DB.prepare(
     "SELECT id,position,source_text AS sourceText,translation_zh AS translationZh FROM paragraphs WHERE article_id=? ORDER BY position"
   )
@@ -75,6 +88,14 @@ async function getArticleDetail(
   )
     .bind(email)
     .all<{ sentenceKey: string; surface: string }>();
+  const figures = await env.DB.prepare(
+    `SELECT id,position,after_paragraph_position AS afterParagraphPosition,
+       alt_text AS altText,caption,source_url AS sourceUrl,width,height,
+       CASE WHEN status='ready' AND object_key IS NOT NULL THEN 1 ELSE 0 END AS available
+     FROM article_figures WHERE article_id=? ORDER BY position`
+  )
+    .bind(id)
+    .all<Omit<ArticleFigure, "available"> & { available: number }>();
   const highlightedBySentence = new Map<string, Set<string>>();
   for (const row of highlightedWords.results) {
     const words = highlightedBySentence.get(row.sentenceKey) || new Set<string>();
@@ -84,8 +105,12 @@ async function getArticleDetail(
   return {
     ...article,
     originalFilename: metadata?.originalFilename || null,
+    sourceUrl: metadata?.sourceUrl || null,
+    sourceAuthor: metadata?.sourceAuthor || null,
+    sourceLicense: metadata?.sourceLicense || null,
     audioTrackReady: Boolean(metadata?.audioTrackKey),
     audioRevision: metadata?.audioTrackKey?.split("/").pop() || null,
+    figures: figures.results.map((figure) => ({ ...figure, available: Boolean(figure.available) })),
     paragraphs: paragraphs.results.map((paragraph) => ({
       ...paragraph,
       sentences: sentences.results
@@ -115,7 +140,13 @@ api.get("/dashboard", async (c) => {
     .bind(email)
     .all<{ date: string }>();
   const dates = new Set(checkins.results.map((row) => row.date));
-  const streak = computeStreak(dates, today);
+  const baseline = await c.env.DB.prepare(
+    `SELECT baseline_date AS date,baseline_count AS count
+     FROM checkin_streak_baselines WHERE owner_email=?`
+  )
+    .bind(email)
+    .first<{ date: string; count: number }>();
+  const streak = computeStreak(dates, today, baseline);
   const vocab = await c.env.DB.prepare(
     "SELECT COUNT(*) AS count FROM vocabulary WHERE owner_email=? AND mastered=0"
   )
@@ -149,6 +180,229 @@ api.get("/articles", async (c) => {
     .bind(email, search, search, status, status)
     .all<ArticleSummary>();
   return c.json(result.results);
+});
+
+const discoveryTopics = new Set<DiscoveryTopic>(DISCOVERY_TOPICS);
+
+function discoveryCursor(value: string | undefined) {
+  if (!value) return 0;
+  try {
+    const offset = Number(atob(value));
+    return Number.isInteger(offset) && offset >= 0 && offset <= 5_000 ? offset : 0;
+  } catch {
+    return 0;
+  }
+}
+
+async function queryHash(value: string) {
+  const bytes = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value));
+  return [...new Uint8Array(bytes)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+async function normalizedDiscoveryQuery(
+  env: AppBindings["Bindings"],
+  email: string,
+  rawQuery: string
+) {
+  const query = rawQuery.trim().slice(0, 120);
+  if (!query || !/[\u3400-\u9fff]/.test(query)) return query;
+  const key = await queryHash(query.toLowerCase());
+  const cached = await env.DB.prepare(
+    "SELECT english_query AS englishQuery FROM discovery_query_cache WHERE query_key=? AND expires_at>CURRENT_TIMESTAMP"
+  ).bind(key).first<{ englishQuery: string }>();
+  if (cached?.englishQuery) return cached.englishQuery;
+  try {
+    const result = await structuredResponse<{ keywords: string[] }>(env, {
+      prompt:
+        "Convert this Chinese news-search request into 3 to 8 concise English search keywords. Keep named entities. Return only the keywords array. QUERY: " + query,
+      schemaName: "discovery_search_keywords",
+      schema: {
+        type: "object",
+        properties: {
+          keywords: { type: "array", items: { type: "string" }, minItems: 1, maxItems: 8 }
+        },
+        required: ["keywords"],
+        additionalProperties: false
+      },
+      model: "qwen3.5-flash",
+      maxTokens: 120
+    });
+    const english = result.data.keywords
+      .map((value) => value.replace(/[^A-Za-z0-9' -]/g, " ").trim())
+      .filter(Boolean)
+      .slice(0, 8)
+      .join(" ");
+    if (!english) return query;
+    await env.DB.batch([
+      env.DB.prepare(
+        `INSERT INTO discovery_query_cache(query_key,original_query,english_query,expires_at)
+         VALUES (?,?,?,datetime('now','+30 days'))
+         ON CONFLICT(query_key) DO UPDATE SET english_query=excluded.english_query,
+           expires_at=excluded.expires_at,created_at=CURRENT_TIMESTAMP`
+      ).bind(key, query, english),
+      env.DB.prepare(
+        `INSERT OR IGNORE INTO usage_ledger(
+           id,owner_email,article_id,kind,amount_micro_usd,input_units,output_units,idempotency_key
+         ) VALUES (?,?,NULL,'text',?,?,?,?)`
+      ).bind(
+        crypto.randomUUID(), email,
+        result.inputTokens + result.outputTokens * 6,
+        result.inputTokens, result.outputTokens, `discovery-query:${email}:${key}`
+      )
+    ]);
+    return english;
+  } catch {
+    return query;
+  }
+}
+
+function ftsExpression(query: string) {
+  const tokens = query.match(/[A-Za-z0-9]+(?:['-][A-Za-z0-9]+)*/g)?.slice(0, 12) || [];
+  return tokens.map((token) => `"${token.replace(/"/g, "")}"*`).join(" OR ");
+}
+
+type DiscoveryRow = {
+  id: string;
+  title: string;
+  summary: string;
+  author: string | null;
+  sourceName: string;
+  publishedAt: string;
+  topics: string;
+  sourceUrl: string;
+  licenseLabel: string;
+  importedArticleId: string | null;
+};
+
+api.get("/discovery", async (c) => {
+  const email = c.get("userEmail");
+  const rawQuery = (c.req.query("q") || "").trim().slice(0, 120);
+  const topicValue = c.req.query("topic") || "";
+  const topic = discoveryTopics.has(topicValue as DiscoveryTopic) ? topicValue : "";
+  const offset = discoveryCursor(c.req.query("cursor"));
+  const normalizedQuery = await normalizedDiscoveryQuery(c.env, email, rawQuery);
+  const expression = ftsExpression(normalizedQuery);
+  const topicPattern = topic ? `%,${topic},%` : "";
+  let rows: DiscoveryRow[];
+  if (expression) {
+    const result = await c.env.DB.prepare(
+      `SELECT d.id,d.title,d.summary,d.author,d.source_name AS sourceName,
+         d.published_at AS publishedAt,d.topics,d.canonical_url AS sourceUrl,
+         d.license_label AS licenseLabel,a.id AS importedArticleId
+       FROM discovery_items_fts
+       JOIN discovery_items d ON d.rowid=discovery_items_fts.rowid
+       LEFT JOIN articles a ON a.discovery_item_id=d.id AND a.owner_email=?
+       WHERE discovery_items_fts MATCH ?
+         AND (',' || d.topics || ',') NOT LIKE '%,business,%'
+         AND (?='' OR (',' || d.topics || ',') LIKE ?)
+       ORDER BY bm25(discovery_items_fts),d.published_at DESC
+       LIMIT 21 OFFSET ?`
+    ).bind(email, expression, topic, topicPattern, offset).all<DiscoveryRow>();
+    rows = result.results;
+  } else if (rawQuery) {
+    rows = [];
+  } else {
+    const result = await c.env.DB.prepare(
+      `SELECT d.id,d.title,d.summary,d.author,d.source_name AS sourceName,
+         d.published_at AS publishedAt,d.topics,d.canonical_url AS sourceUrl,
+         d.license_label AS licenseLabel,a.id AS importedArticleId
+       FROM discovery_items d
+       LEFT JOIN articles a ON a.discovery_item_id=d.id AND a.owner_email=?
+       WHERE (',' || d.topics || ',') NOT LIKE '%,business,%'
+         AND (?='' OR (',' || d.topics || ',') LIKE ?)
+       ORDER BY (a.id IS NULL) DESC,d.published_at DESC
+       LIMIT 80 OFFSET ?`
+    ).bind(email, topic, topicPattern, offset).all<DiscoveryRow>();
+    const buckets = new Map<string, DiscoveryRow[]>();
+    for (const row of result.results) {
+      const bucket = buckets.get(row.sourceName) || [];
+      bucket.push(row);
+      buckets.set(row.sourceName, bucket);
+    }
+    rows = [];
+    while (rows.length < 21 && [...buckets.values()].some((bucket) => bucket.length)) {
+      for (const bucket of buckets.values()) {
+        const next = bucket.shift();
+        if (next) rows.push(next);
+        if (rows.length === 21) break;
+      }
+    }
+  }
+  const hasMore = rows.length > 20;
+  const payload: DiscoveryResponse = {
+    items: rows.slice(0, 20).map((row) => ({
+      ...row,
+      topics: row.topics.split(",").filter((value) => discoveryTopics.has(value as DiscoveryTopic)) as DiscoveryTopic[]
+    })),
+    nextCursor: hasMore ? btoa(String(offset + 20)) : null,
+    normalizedQuery: rawQuery && normalizedQuery !== rawQuery ? normalizedQuery : null
+  };
+  return c.json(payload);
+});
+
+api.post("/discovery/sync", async (c) => {
+  const results = await syncDiscovery(c.env);
+  const figureBackfillQueued = await queueFigureBackfill(c.env);
+  return c.json({
+    results,
+    failed: results.filter((item) => item.error).length,
+    figureBackfillQueued
+  });
+});
+
+api.post("/discovery/:id/import", async (c) => {
+  const email = c.get("userEmail");
+  const item = await c.env.DB.prepare(
+    `SELECT id,source_key AS sourceKey,canonical_url AS sourceUrl,title,author,
+       published_at AS publishedAt,source_name AS sourceName,license_label AS licenseLabel
+     FROM discovery_items WHERE id=?`
+  ).bind(c.req.param("id")).first<{
+    id: string;
+    sourceKey: string;
+    sourceUrl: string;
+    title: string;
+    author: string | null;
+    publishedAt: string;
+    sourceName: string;
+    licenseLabel: string;
+  }>();
+  if (!item) return c.json({ error: "推荐文章已过期，请刷新后重试" }, 404);
+  const existing = await c.env.DB.prepare(
+    "SELECT id FROM articles WHERE owner_email=? AND discovery_item_id=?"
+  ).bind(email, item.id).first<{ id: string }>();
+  if (existing) return c.json({ id: existing.id, existing: true });
+  try {
+    const extracted = await extractDiscoveryArticle(item.sourceKey, item.sourceUrl);
+    const articleId = crypto.randomUUID();
+    const pageId = crypto.randomUUID();
+    await c.env.DB.batch([
+      c.env.DB.prepare(
+        `INSERT INTO articles(
+           id,owner_email,title,source,published_at,status,page_count,origin_type,
+           source_url,source_author,source_license,discovery_item_id
+         ) VALUES (?,?,?,?,?,'extracting',1,'web',?,?,?,?)`
+      ).bind(
+        articleId, email, item.title, item.sourceName, item.publishedAt,
+        item.sourceUrl, item.author, item.licenseLabel, item.id
+      ),
+      c.env.DB.prepare(
+        `INSERT INTO pages(id,article_id,position,mime_type,extracted_text,rotation)
+         VALUES (?,?,0,'text/html',?,0)`
+      ).bind(pageId, articleId, extracted.text),
+      c.env.DB.prepare(
+        "INSERT INTO jobs(id,article_id,step,item_id,status) VALUES (?,?, 'extract','', 'queued')"
+      ).bind(`${articleId}:extract:`, articleId)
+    ]);
+    try {
+      await c.env.PROCESSING_QUEUE.send({ step: "extract", articleId, ownerEmail: email });
+    } catch (error) {
+      await c.env.DB.prepare("DELETE FROM articles WHERE id=?").bind(articleId).run();
+      throw error;
+    }
+    return c.json({ id: articleId, existing: false }, 201);
+  } catch (error) {
+    return jsonError(c, error, 422);
+  }
 });
 
 api.get("/articles/:id", async (c) => {
@@ -345,7 +599,7 @@ api.post("/articles/:id/retry", async (c) => {
     "SELECT step,item_id AS itemId FROM jobs WHERE article_id=? AND status='failed'"
   )
     .bind(article.id)
-    .all<{ step: "extract" | "translate" | "voice" | "glossary"; itemId: string }>();
+    .all<{ step: "extract" | "translate" | "voice" | "glossary" | "figures"; itemId: string }>();
   for (const job of failed.results) {
     await c.env.DB.prepare(
       "UPDATE jobs SET status='queued',error_message=NULL WHERE article_id=? AND step=? AND item_id=?"
@@ -407,9 +661,10 @@ api.delete("/articles/:id", async (c) => {
     `SELECT original_r2_key AS key FROM articles WHERE id=?
      UNION ALL SELECT audio_track_key AS key FROM articles WHERE id=?
      UNION ALL SELECT r2_key AS key FROM pages WHERE article_id=?
-     UNION ALL SELECT audio_r2_key AS key FROM sentences WHERE article_id=?`
+     UNION ALL SELECT audio_r2_key AS key FROM sentences WHERE article_id=?
+     UNION ALL SELECT object_key AS key FROM article_figures WHERE article_id=?`
   )
-    .bind(article.id, article.id, article.id, article.id)
+    .bind(article.id, article.id, article.id, article.id, article.id)
     .all<{ key: string | null }>();
   const keys = [...new Set(objects.results.map((row) => row.key).filter(Boolean) as string[])];
   await deleteObjects(c.env, keys);
@@ -473,6 +728,26 @@ api.get("/articles/:articleId/pages/:pageId", async (c) => {
         headers: { "Content-Type": object.contentType || page.mimeType }
       })
     : c.json({ error: "页面不存在" }, 404);
+});
+
+api.get("/articles/:articleId/figures/:figureId", async (c) => {
+  const figure = await c.env.DB.prepare(
+    `SELECT f.object_key AS key FROM article_figures f
+     JOIN articles a ON a.id=f.article_id
+     WHERE f.id=? AND f.article_id=? AND f.status='ready' AND a.owner_email=?`
+  )
+    .bind(c.req.param("figureId"), c.req.param("articleId"), c.get("userEmail"))
+    .first<{ key: string | null }>();
+  if (!figure?.key) return c.json({ error: "图表不存在" }, 404);
+  const object = await getObject(c.env, figure.key);
+  return object
+    ? new Response(object.body, {
+        headers: {
+          "Content-Type": object.contentType,
+          "Cache-Control": "private, max-age=86400"
+        }
+      })
+    : c.json({ error: "图表不存在" }, 404);
 });
 
 api.get("/audio/:sentenceId", async (c) => {

@@ -36,6 +36,9 @@
       }
     ]
   },
+  "triggers": {
+    "crons": ["17 */6 * * *"]
+  },
   "vars": {
     "ENVIRONMENT": "production",
     "BAILIAN_COMPATIBLE_BASE_URL": "https://dashscope.aliyuncs.com/compatible-mode/v1",

@@ -8,9 +8,10 @@ export default defineConfig({
     VitePWA({
       registerType: "autoUpdate",
       manifest: {
-        name: "The Daily Margin",
-        short_name: "外刊打卡",
+        name: "每日外刊",
+        short_name: "每日外刊",
         description: "个人英文外刊精读、跟读与生词管理工具",
+        lang: "zh-CN",
         theme_color: "#9b2c2c",
         background_color: "#f5f0e8",
         display: "standalone",

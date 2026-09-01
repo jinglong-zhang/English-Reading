@@ -63,7 +63,7 @@ export default function HomePage() {
         <p>
           {data.activeArticle
             ? "上次停下的地方已经替你保留，继续完成今天的精读。"
-            : "导入一篇你喜欢的外刊，让文字、翻译和声音在同一页相遇。"}
+            : "挑选一篇你感兴趣的外刊，让文字、翻译和声音在同一页相遇。"}
         </p>
         {data.activeArticle ? (
           <Link className="hero-action" to={`/read/${data.activeArticle.id}`}>
@@ -72,9 +72,9 @@ export default function HomePage() {
             <ArrowRight size={18} />
           </Link>
         ) : (
-          <Link className="hero-action" to="/import">
+          <Link className="hero-action" to="/discover">
             <Plus size={19} />
-            导入今日外刊
+            挑选今日外刊
             <ArrowRight size={18} />
           </Link>
         )}
@@ -107,10 +107,10 @@ export default function HomePage() {
           ) : (
             <EmptyState
               title="书架还是空的"
-              body="从 PDF、截图或照片开始你的第一篇外刊精读。"
+              body="从推荐文章开始，或导入 PDF、截图和照片完成第一篇外刊精读。"
               action={
-                <Link to="/import" className="button primary">
-                  <Plus size={17} /> 导入第一篇
+                <Link to="/discover" className="button primary">
+                  <Plus size={17} /> 挑选第一篇
                 </Link>
               }
             />

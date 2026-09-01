@@ -10,7 +10,7 @@ export const ARTICLE_STATUSES = [
 ] as const;
 
 export type ArticleStatus = (typeof ARTICLE_STATUSES)[number];
-export type QueueStep = "extract" | "translate" | "voice" | "glossary";
+export type QueueStep = "extract" | "translate" | "voice" | "glossary" | "figures";
 
 export interface QueueMessage {
   step: QueueStep;
@@ -33,6 +33,37 @@ export interface ArticleSummary {
   errorMessage?: string | null;
 }
 
+export const DISCOVERY_TOPICS = [
+  "world",
+  "technology",
+  "science",
+  "health",
+  "environment",
+  "culture",
+  "lifestyle"
+] as const;
+
+export type DiscoveryTopic = (typeof DISCOVERY_TOPICS)[number];
+
+export interface DiscoveryItem {
+  id: string;
+  title: string;
+  summary: string;
+  author: string | null;
+  sourceName: string;
+  publishedAt: string;
+  topics: DiscoveryTopic[];
+  sourceUrl: string;
+  licenseLabel: string;
+  importedArticleId: string | null;
+}
+
+export interface DiscoveryResponse {
+  items: DiscoveryItem[];
+  nextCursor: string | null;
+  normalizedQuery: string | null;
+}
+
 export interface Sentence {
   id: string;
   paragraphId: string;
@@ -53,11 +84,27 @@ export interface Paragraph {
   sentences: Sentence[];
 }
 
+export interface ArticleFigure {
+  id: string;
+  position: number;
+  afterParagraphPosition: number;
+  altText: string;
+  caption: string;
+  sourceUrl: string;
+  width: number | null;
+  height: number | null;
+  available: boolean;
+}
+
 export interface ArticleDetail extends ArticleSummary {
   originalFilename: string | null;
+  sourceUrl: string | null;
+  sourceAuthor: string | null;
+  sourceLicense: string | null;
   audioTrackReady: boolean;
   audioRevision: string | null;
   paragraphs: Paragraph[];
+  figures: ArticleFigure[];
 }
 
 export interface Settings {

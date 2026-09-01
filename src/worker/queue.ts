@@ -13,6 +13,7 @@ import {
 import { deleteObjects, getObject, putObject } from "./objectStore";
 import { loadDictionaryBundle } from "./dictionaryCache";
 import { cleanSourceChineseTitle } from "./sourceTitle";
+import { refreshArticleFigures } from "./discovery";
 
 const PAGE_PROCESSING_CONCURRENCY = 3;
 const GLOSSARY_WORD_LIMIT = 120;
@@ -167,7 +168,7 @@ async function failJob(
   const job = await env.DB.prepare("SELECT attempts FROM jobs WHERE id=?")
     .bind(id)
     .first<{ attempts: number }>();
-  if (step === "glossary") {
+  if (step === "glossary" || step === "figures") {
     await env.DB.prepare(
       "UPDATE jobs SET status='failed',error_message=?,updated_at=CURRENT_TIMESTAMP WHERE id=?"
     )
@@ -291,7 +292,10 @@ async function extract(env: Env, message: QueueMessage) {
     ).bind(title || "未命名外刊", sourceTitleZh, sourceTitleZh, message.articleId),
     env.DB.prepare(
       "INSERT OR IGNORE INTO jobs(id,article_id,step,item_id,status) VALUES (?,?, 'translate','', 'queued')"
-    ).bind(`${message.articleId}:translate:`, message.articleId)
+    ).bind(`${message.articleId}:translate:`, message.articleId),
+    env.DB.prepare(
+      "INSERT OR IGNORE INTO jobs(id,article_id,step,item_id,status) VALUES (?,?, 'figures','', 'queued')"
+    ).bind(`${message.articleId}:figures:`, message.articleId)
   ];
   await env.DB.batch(statements);
   const characterCount = allParagraphs.reduce((total, text) => total + text.length, 0);
@@ -306,6 +310,15 @@ async function extract(env: Env, message: QueueMessage) {
     articleId: message.articleId,
     ownerEmail: message.ownerEmail
   });
+  try {
+    await env.PROCESSING_QUEUE.send({
+      step: "figures",
+      articleId: message.articleId,
+      ownerEmail: message.ownerEmail
+    });
+  } catch (error) {
+    console.error("Failed to enqueue article figures", error);
+  }
 }
 
 async function translate(env: Env, message: QueueMessage) {
@@ -864,6 +877,7 @@ async function processMessage(env: Env, message: QueueMessage) {
     if (message.step === "extract") await extract(env, message);
     if (message.step === "translate") await translate(env, message);
     if (message.step === "glossary") await glossary(env, message);
+    if (message.step === "figures") await refreshArticleFigures(env, message.articleId, message.ownerEmail);
     if (message.step === "voice") await voice(env, message);
     await completeJob(env, job.id);
   } catch (error) {

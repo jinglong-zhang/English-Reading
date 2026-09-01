@@ -4,6 +4,7 @@ import { api } from "./routes";
 import { handleQueue } from "./queue";
 import type { QueueMessage } from "../shared/types";
 import { login, logout, sessionStatus } from "./auth";
+import { queueFigureBackfill, syncDiscovery } from "./discovery";
 
 const app = new Hono<{ Bindings: Env }>();
 app.get("/api/session", sessionStatus);
@@ -15,5 +16,9 @@ app.all("*", (c) => c.env.ASSETS.fetch(c.req.raw));
 
 export default {
   fetch: app.fetch,
-  queue: (batch: MessageBatch<QueueMessage>, env: Env) => handleQueue(batch, env)
+  queue: (batch: MessageBatch<QueueMessage>, env: Env) => handleQueue(batch, env),
+  scheduled: async (_controller: ScheduledController, env: Env) => {
+    await syncDiscovery(env, true);
+    await queueFigureBackfill(env);
+  }
 } satisfies ExportedHandler<Env, QueueMessage>;

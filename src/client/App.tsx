@@ -1,15 +1,16 @@
 import {
   BookMarked,
   BookOpenText,
+  Compass,
   House,
   LoaderCircle,
   LockKeyhole,
-  Plus,
   Settings as SettingsIcon
 } from "lucide-react";
 import { FormEvent, useEffect, useState } from "react";
 import { NavLink, Route, Routes, useLocation } from "react-router-dom";
 import HomePage from "./pages/HomePage";
+import DiscoverPage from "./pages/DiscoverPage";
 import ImportPage from "./pages/ImportPage";
 import LibraryPage from "./pages/LibraryPage";
 import ReaderPage from "./pages/ReaderPage";
@@ -20,7 +21,7 @@ import VocabularyPage from "./pages/VocabularyPage";
 const navItems = [
   { to: "/", label: "今日", icon: House },
   { to: "/library", label: "文章", icon: BookOpenText },
-  { to: "/import", label: "导入", icon: Plus, primary: true },
+  { to: "/discover", label: "发现", icon: Compass, primary: true },
   { to: "/vocabulary", label: "生词", icon: BookMarked },
   { to: "/settings", label: "设置", icon: SettingsIcon }
 ];
@@ -32,9 +33,9 @@ function AppShell() {
     <div className={immersive ? "app immersive" : "app"}>
       {!immersive && (
         <header className="masthead">
-          <div className="brand-kicker">A DAILY ENGLISH PRACTICE</div>
+          <div className="brand-kicker">THE DAILY MARGIN</div>
           <div className="brand-row">
-            <h1>The Daily Margin</h1>
+            <h1>每日外刊</h1>
             <span className="edition">PERSONAL EDITION</span>
           </div>
         </header>
@@ -43,6 +44,7 @@ function AppShell() {
         <Routes>
           <Route path="/" element={<HomePage />} />
           <Route path="/library" element={<LibraryPage />} />
+          <Route path="/discover" element={<DiscoverPage />} />
           <Route path="/import" element={<ImportPage />} />
           <Route path="/review/:id" element={<ReviewPage />} />
           <Route path="/read/:id" element={<ReaderPage />} />
@@ -113,8 +115,8 @@ export default function App() {
     return (
       <div className="login-page">
         <div className="login-card">
-          <div className="brand-kicker">A DAILY ENGLISH PRACTICE</div>
-          <h1>The Daily Margin</h1>
+          <div className="brand-kicker">THE DAILY MARGIN</div>
+          <h1>每日外刊</h1>
           <LockKeyhole size={25} strokeWidth={1.5} />
           <p>输入一次个人密码，这台设备以后会自动登录。</p>
           <form onSubmit={submit}>

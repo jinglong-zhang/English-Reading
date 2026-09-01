@@ -69,8 +69,10 @@ button {
 
 .login-card h1 {
   margin: 8px 0 28px;
-  font-family: Georgia, serif;
+  font-family: "Noto Serif SC", STSong, SimSun, serif;
+  font-size: 34px;
   font-weight: 500;
+  letter-spacing: 0.12em;
 }
 
 .login-card > p {
@@ -137,10 +139,10 @@ a {
 
 .brand-row h1 {
   margin: 4px 0 0;
-  font-family: var(--serif);
+  font-family: "Noto Serif SC", STSong, SimSun, serif;
   font-size: clamp(29px, 5vw, 46px);
   font-weight: 500;
-  letter-spacing: -0.045em;
+  letter-spacing: 0.11em;
 }
 
 .edition {
@@ -404,6 +406,68 @@ a {
 .article-card:hover {
   transform: translateY(-2px);
   box-shadow: 0 12px 30px rgb(57 44 29 / 8%);
+}
+
+.swipe-card-shell {
+  position: relative;
+  overflow: hidden;
+  min-width: 0;
+  border-radius: 2px;
+  background: #a5292f;
+}
+
+.swipe-card-foreground {
+  position: relative;
+  z-index: 1;
+  height: 100%;
+  background: var(--paper);
+  touch-action: pan-y;
+  transition: transform 180ms ease-out;
+  will-change: transform;
+}
+
+.swipe-card-foreground.is-dragging {
+  transition: none;
+}
+
+.swipe-card-foreground .article-card {
+  height: 100%;
+}
+
+.swipe-delete-action {
+  position: absolute;
+  z-index: 0;
+  top: 0;
+  right: 0;
+  display: flex;
+  width: 88px;
+  height: 100%;
+  align-items: center;
+  justify-content: center;
+  flex-direction: column;
+  gap: 7px;
+  border: 0;
+  color: #fff;
+  background: #a5292f;
+  font-size: 12px;
+  font-weight: 750;
+}
+
+.swipe-delete-action:focus-visible {
+  outline: 2px solid #fff;
+  outline-offset: -4px;
+}
+
+.swipe-delete-action:disabled {
+  cursor: wait;
+  opacity: 0.8;
+}
+
+.swipe-delete-hint {
+  margin: 12px 0 0;
+  color: var(--muted);
+  font-size: 11px;
+  text-align: center;
 }
 
 .article-card-main {
@@ -1248,6 +1312,11 @@ a {
   gap: 9px;
   color: var(--muted);
   font-size: 10px;
+  white-space: nowrap;
+}
+
+.article-byline > span {
+  flex: 0 0 auto;
 }
 
 .article-byline button {
@@ -1261,6 +1330,191 @@ a {
   background: transparent;
   font-size: 10px;
   font-weight: 700;
+  white-space: nowrap;
+}
+
+.discovery-search-panel {
+  display: grid;
+  gap: 14px;
+  padding: 20px;
+  border: 1px solid var(--line);
+  background: rgb(248 244 236 / 66%);
+}
+
+.discovery-search {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 12px;
+  padding: 7px 8px 7px 14px;
+  border: 1px solid var(--line);
+  background: var(--paper);
+}
+
+.discovery-search > svg {
+  color: var(--muted);
+}
+
+.discovery-search input {
+  min-width: 0;
+  padding: 9px 0;
+  border: 0;
+  outline: 0;
+  color: var(--ink);
+  background: transparent;
+  font: inherit;
+}
+
+.topic-chips {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.topic-chips button {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 7px 11px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  color: var(--muted);
+  background: transparent;
+  font-size: 11px;
+}
+
+.topic-chips button.active {
+  border-color: var(--accent);
+  color: #fff;
+  background: var(--accent);
+}
+
+.topic-chips .sync-discovery {
+  margin-left: auto;
+}
+
+.query-hint {
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.discovery-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+}
+
+.discovery-card {
+  display: flex;
+  min-height: 360px;
+  flex-direction: column;
+  padding: 22px;
+  border: 1px solid var(--line);
+  background: rgb(250 247 241 / 82%);
+}
+
+.discovery-card-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  color: var(--muted);
+  font-size: 10px;
+  letter-spacing: 0.04em;
+}
+
+.discovery-card-meta strong {
+  color: var(--accent);
+  font-size: 10px;
+  text-transform: uppercase;
+}
+
+.discovery-topics {
+  display: flex;
+  gap: 6px;
+  margin-top: 16px;
+}
+
+.discovery-topics span {
+  padding: 3px 7px;
+  border-radius: 999px;
+  color: var(--muted);
+  background: var(--soft);
+  font-size: 9px;
+}
+
+.discovery-card h2 {
+  margin: 12px 0 7px;
+  font-family: var(--serif);
+  font-size: clamp(22px, 3vw, 30px);
+  font-weight: 500;
+  line-height: 1.15;
+  letter-spacing: -0.025em;
+}
+
+.discovery-author {
+  color: var(--muted);
+  font-size: 10px;
+}
+
+.discovery-card > p {
+  display: -webkit-box;
+  overflow: hidden;
+  margin: 14px 0 20px;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.7;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 4;
+}
+
+.discovery-card .notice {
+  margin: 0 0 14px;
+  font-size: 11px;
+}
+
+.discovery-card footer {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  margin-top: auto;
+  padding-top: 16px;
+  border-top: 1px solid var(--line);
+}
+
+.discovery-card footer a {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.discovery-more {
+  justify-self: center;
+  margin: 6px auto 0;
+}
+
+.discovery-empty {
+  display: grid;
+  justify-items: center;
+  gap: 10px;
+  padding: 52px 20px;
+  border: 1px dashed var(--line);
+  color: var(--muted);
+  text-align: center;
+}
+
+.discovery-empty h2,
+.discovery-empty p {
+  margin: 0;
+}
+
+.discovery-empty h2 {
+  color: var(--ink);
+  font-family: var(--serif);
+  font-weight: 500;
 }
 
 .article-body {
@@ -1269,6 +1523,49 @@ a {
 
 .reading-paragraph {
   margin-bottom: 34px;
+}
+
+.reader-figure {
+  margin: 2px 0 32px;
+  background: #fff;
+}
+
+.reader-figure > a {
+  display: block;
+}
+
+.reader-figure img {
+  display: block;
+  width: 100%;
+  height: auto;
+  object-fit: contain;
+}
+
+.reader-figure-fallback {
+  display: grid;
+  min-height: 104px;
+  place-content: center;
+  justify-items: center;
+  gap: 10px;
+  padding: 18px;
+  border: 1px dashed var(--line);
+  color: var(--muted);
+  background: var(--soft);
+  text-align: center;
+}
+
+.reader-figure-fallback strong {
+  color: var(--ink);
+  font-family: var(--serif);
+  font-size: 16px;
+}
+
+.reader-figure-fallback a {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--accent);
+  font-size: 11px;
 }
 
 .english-copy {
@@ -2070,8 +2367,21 @@ a {
   }
 
   .article-list,
-  .vocab-list {
+  .vocab-list,
+  .discovery-grid {
     grid-template-columns: 1fr;
+  }
+
+  .discovery-search {
+    grid-template-columns: auto minmax(0, 1fr);
+  }
+
+  .discovery-search .button {
+    grid-column: 1 / -1;
+  }
+
+  .topic-chips .sync-discovery {
+    margin-left: 0;
   }
 
   .streak-panel {
@@ -2206,6 +2516,8 @@ a {
   .paper-panel,
   .settings-section,
   .vocab-card,
+  .discovery-card,
+  .discovery-search,
   .review-metadata,
   .paragraph-row,
   .page-preview,
@@ -2215,12 +2527,22 @@ a {
 
   .streak-panel,
   .paper-panel,
-  .settings-section {
+  .settings-section,
+  .discovery-search-panel {
     background: rgb(41 37 32 / 88%);
   }
 
   .article-card:hover {
     box-shadow: 0 12px 30px rgb(0 0 0 / 24%);
+  }
+
+  .swipe-card-shell,
+  .swipe-delete-action {
+    background: #8f2d31;
+  }
+
+  .swipe-card-foreground {
+    background: #29241f;
   }
 
   .article-icon,

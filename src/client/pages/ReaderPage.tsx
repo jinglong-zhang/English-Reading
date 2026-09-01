@@ -17,10 +17,11 @@ import {
   Volume2,
   X
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate, useParams } from "react-router-dom";
 import type {
   ArticleDetail,
+  ArticleFigure,
   LookupResult,
   Sentence,
   Settings
@@ -34,6 +35,34 @@ type SelectedWord = { surface: string; sentence: Sentence };
 type ReadingToken =
   | { kind: "text"; value: string }
   | { kind: "word"; surface: string; suffix: string };
+
+function ReaderFigure({ articleId, figure }: { articleId: string; figure: ArticleFigure }) {
+  const [imageFailed, setImageFailed] = useState(false);
+  const showImage = figure.available && !imageFailed;
+  return (
+    <figure className="reader-figure">
+      {showImage ? (
+        <a href={figure.sourceUrl} target="_blank" rel="noreferrer" aria-label="查看原图">
+          <img
+            src={`/api/articles/${articleId}/figures/${figure.id}`}
+            alt={figure.altText || figure.caption || "文章图表"}
+            width={figure.width || undefined}
+            height={figure.height || undefined}
+            loading="lazy"
+            onError={() => setImageFailed(true)}
+          />
+        </a>
+      ) : (
+        <div className="reader-figure-fallback">
+          <strong>图表暂时无法加载</strong>
+          <a href={figure.sourceUrl} target="_blank" rel="noreferrer">
+            打开原图 <ExternalLink size={12} />
+          </a>
+        </div>
+      )}
+    </figure>
+  );
+}
 
 function tokenize(text: string) {
   const tokens: ReadingToken[] = [];
@@ -375,7 +404,7 @@ export default function ReaderPage() {
           </button>
           <a
             className="icon-button"
-            href={`/api/articles/${id}/source`}
+            href={article.sourceUrl || `/api/articles/${id}/source`}
             target="_blank"
             rel="noreferrer"
             aria-label="打开原文"
@@ -419,10 +448,14 @@ export default function ReaderPage() {
           </div>
         </header>
         <div className="article-body">
+          {article.figures
+            .filter((figure) => figure.afterParagraphPosition < 0)
+            .map((figure) => <ReaderFigure key={figure.id} articleId={article.id} figure={figure} />)}
           {article.paragraphs.map((paragraph) => {
             const showTranslation = translationVisible || openTranslations.has(paragraph.id);
             return (
-              <section className="reading-paragraph" key={paragraph.id}>
+              <Fragment key={paragraph.id}>
+              <section className="reading-paragraph">
                 <div className="english-copy">
                   {paragraph.sentences.map((sentence) => {
                     const index = sentences.findIndex((item) => item.id === sentence.id);
@@ -510,6 +543,10 @@ export default function ReaderPage() {
                   </button>
                 )}
               </section>
+              {article.figures
+                .filter((figure) => figure.afterParagraphPosition === paragraph.position)
+                .map((figure) => <ReaderFigure key={figure.id} articleId={article.id} figure={figure} />)}
+              </Fragment>
             );
           })}
         </div>

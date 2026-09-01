@@ -1,6 +1,15 @@
-# The Daily Margin：开发与交接文档
+# 每日外刊（The Daily Margin）：开发与交接文档
 
-最后更新：2026-08-05（Asia/Shanghai）
+最后更新：2026-09-01（Asia/Shanghai）
+
+## 文档职责与开发入口
+
+开发、排障、部署或开启新 Codex 对话时，**以本文件 `PROJECT_HANDOFF.md` 为主要入口和事实基线**。
+它负责记录完整架构、数据模型、产品决策、线上资源、迁移、验证方式、已知限制和后续任务。
+
+`README.md` 只负责仓库首页的项目简介、当前主流程和最短本地启动步骤。两份文档出现冲突时，应先以
+当前代码、迁移和线上状态核实，再修正本文件；不能仅根据 README 推断完整实现。每次新增功能、迁移、
+线上资源或重要界面决策，都应在同一轮修改中同步更新本文件。
 
 回归测试约定：涉及查词预热的真实数据验证只使用最新的 9 页、95 句文章
 `4c605d62-d71e-46b2-91fb-20fbc2cd16e8`；配音时间轴回归仍可使用 3 页、27 句文章
@@ -30,17 +39,26 @@
 - 上下文查词、音标、中文语境义、单词发音和生词本。
 - 保存阅读进度、阅读时长、打卡日期和连续天数。
 - 删除文章及其正文、翻译、音频、查词记录和学习进度。
+- 从“发现”页浏览、搜索和按主题筛选 VOA Learning English、Global Voices、Our World in Data、
+  NASA/JPL 的近期文章；只有点“加入阅读”后才抓取正文并产生 AI/TTS 成本。
+- 网页文章会提取并缓存数据图、地图、信息图和解释性示意图，按原文段落位置插入阅读页；新闻照片、
+  头像、Logo 和装饰图会被过滤，历史网页文章由定时任务逐步回填图表。
+- 文章库支持向左滑动卡片后删除文章。
 - 以首次密码登录加一年期 HttpOnly Cookie 保护个人数据和 AI 额度。
 - 跟随 iOS 系统深色模式，阅读页、查词卡片、生词本、设置、导入与登录页使用统一深色表面和高对比度
   文字；原生表单、自动填充和 Safari/PWA 顶栏颜色也随主题切换。
 - 阅读正文会把该句已经完成词典卡片预热的重点词显示为红色下划线；当前点击查看的词额外显示淡红
   背景。标记按句子缓存生成，不会把尚未缓存的同形词误标为可即时查询。
 
+当前产品主名称为“每日外刊”；`THE DAILY MARGIN` 保留为小号英文品牌标识。PWA 名称、iOS 主屏幕
+名称和中文界面均使用“每日外刊”，浏览器标题为“每日外刊 · The Daily Margin”。Worker 名称、域名、
+Cookie 名称等内部技术标识继续沿用 `foreign-press-reading` / `daily-margin`，不要仅为改名迁移这些标识。
+
 线上地址：
 
 <https://foreign-press-reading.daily-margin-reader.workers.dev>
 
-当前已有三篇真实文章处理完成：
+以下是 2026-08-05 留存的真实回归样例，不代表线上当前文章总数；需要确认现存数据时应查询 D1：
 
 - 最新文章：`These 6 Signs Mean You Carry a Rare Aura That Terrifies Most People`
 - 文章 ID：`4c605d62-d71e-46b2-91fb-20fbc2cd16e8`
@@ -72,6 +90,20 @@
 底层仍保留 `/review` 和 `/confirm` 等兼容接口，但新导入不会使用这些步骤。后续可在确认没有旧数据依赖后清理。
 
 PWA 只缓存应用外壳，不离线缓存文章、原文件、翻译或音频。
+
+发现页与阅读页的当前决策：
+
+- 发现 Feed 每 6 小时同步一次；来源为 VOA Learning English、Global Voices、Our World in Data 和
+  NASA/JPL。主题为世界、科技、科学、健康、环境、文化和生活。
+- 商业、金融、市场和宏观经济内容在 Feed 解析阶段排除，查询阶段也屏蔽旧 `business` 标签。
+- 中文搜索词会在必要时用文本模型归一化为英文关键词；普通浏览和英文搜索不调用模型。
+- 发现页只保存 Feed 元数据。用户明确点“加入阅读”后，才从允许的官方域名提取正文；不绕过登录、
+  验证码或付费墙。
+- 阅读页标题上方保留期刊来源；标题下方只显示“页数 · 句数 · 翻译开关”。作者、日期以及重复的
+  “来源 / 许可 / 中文翻译与配音由 AI 生成”说明不在此区域展示，避免手机端拥挤。
+- 图表正常加载时只显示图片，图片本身可点击打开原图，不显示额外图注、替代说明或“查看原图”文字栏。
+  图片失败时才显示紧凑的“图表暂时无法加载”和原图入口。来源、许可、caption 和 alt 文本仍保存在
+  后端，其中 alt 文本用于图片可访问性和失败处理。
 
 ## 3. 技术栈
 
@@ -105,6 +137,7 @@ src/client/
   pages/ImportPage.tsx    PDF.js/HEIC 预处理与一步上传
   pages/ReviewPage.tsx    自动处理进度页；ready 后跳阅读页
   pages/ReaderPage.tsx    双语阅读、播放、查词和打卡
+  pages/DiscoverPage.tsx  发现 Feed、主题筛选、搜索与加入阅读
   pages/LibraryPage.tsx   文章库
   pages/VocabularyPage.tsx 生词本
   pages/SettingsPage.tsx  阅读与预算设置
@@ -114,7 +147,8 @@ src/worker/
   index.ts                Worker 入口、Session API、静态资源与 Queue
   auth.ts                 Cookie 登录、Basic/Access 兼容认证
   routes.ts               REST API
-  queue.ts                extract/translate/voice 后台处理
+  queue.ts                extract/figures/translate/glossary/voice 后台处理
+  discovery.ts            Feed 同步、网页正文/图表提取、图表回填
   ai.ts                   百炼 OpenAI 兼容接口、OCR 与 TTS
   objectStore.ts          D1 二进制分块存储
   budget.ts               用量预留、账本和上海时区
@@ -129,6 +163,13 @@ migrations/0004_remove_sentence_gap.sql
 migrations/0005_article_audio_track.sql
 migrations/0006_article_title_translation.sql
 migrations/0007_glossary_jobs.sql
+migrations/0008_pronunciation_cache.sql
+migrations/0009_dictionary_cards.sql
+migrations/0010_dictionary_pronunciation_candidates.sql
+migrations/0011_article_discovery.sql
+migrations/0012_discovery_health_environment.sql
+migrations/0013_checkin_streak_baseline.sql
+migrations/0014_article_figures.sql
 wrangler.jsonc            Cloudflare 资源与模型配置
 ```
 
@@ -164,10 +205,15 @@ npx wrangler queues info foreign-press-processing
 Cloudflare Secret：
 
 - `BAILIAN_API_KEY`
+- `BAILIAN_COSY_VOICE_US`
 - `APP_PASSWORD`
 - `MERRIAM_WEBSTER_COLLEGIATE_KEY`
+- `YOUDAO_APP_ID`
+- `YOUDAO_APP_SECRET`
 
-两者已在线设置。密码和 API Key 不写入仓库。本次交接时已按用户要求更新登录密码；修改 `APP_PASSWORD` 会让所有已有 Cookie 自动失效，需要重新登录一次。
+这些值不得写入仓库。部署新环境时必须逐项设置；修改 `APP_PASSWORD` 会让所有已有 Cookie 自动失效，
+需要重新登录一次。是否已在线设置应以 `wrangler secret list` 或相应功能的线上验证为准，文档不记录
+Secret 的真实值。
 
 `wrangler.jsonc` 中的普通变量：
 
@@ -254,6 +300,19 @@ uploading | extracting | needs_review | queued | translating | voicing | ready |
 uploading → extracting → queued → translating → voicing → ready
 ```
 
+网页文章在提取后会并行投递 `translate` 和 `figures`；`figures` 失败不阻塞翻译、配音或文章进入
+`ready`。独立的 `glossary` 预热同样是非阻塞任务。
+
+### Discovery
+
+- Cron 表达式为 `17 */6 * * *`，每 6 小时同步一次全部官方 Feed，并为尚未同步图表的历史网页文章
+  投递回填任务；管理接口 `POST /api/discovery/sync` 也会执行相同操作。
+- Feed 只保存近期开源/可直接访问文章的元数据和全文检索索引。普通来源保留 90 天；VOA
+  Health & Lifestyle 因 Feed 更新频率不同不套用这一清理条件。
+- 网页导入限制为配置中的 HTTPS 官方域名，最多跟随 3 次仍受域名校验的重定向；HTML 上限 2 MiB，
+  正文必须为 400–8,000 个英文词。
+- 导入已存在的 discovery item 时直接返回原 article ID，不创建重复文章。
+
 ### Extract
 
 - 页面已有足够文字时，直接使用浏览器提取结果。
@@ -264,6 +323,19 @@ uploading → extracting → queued → translating → voicing → ready
 - 页面清理按最多 3 页并行执行，结果仍按原页顺序合并；17 页样例原先串行约需 7 分钟。
 - PDF 双栏内容会由客户端标记英文左栏和中文右栏，服务端提示词只保留英文正文。
 - 完成后直接预留预算并投递 translate，不进入人工校对。
+
+### Figures
+
+- 只处理 `origin_type='web'` 的网页文章。候选来自原文 `figure/img/figcaption` 结构，并根据描述和 URL
+  保留 chart、graph、map、diagram、infographic、data visualization 等解释性视觉内容；Logo、头像、
+  人像、缩略图、广告和装饰图被排除，每篇最多 20 张。
+- 图片 URL 必须为 HTTPS 且属于当前来源允许域名，最多跟随 3 次受校验的重定向；仅接受 PNG、JPEG、
+  WebP、AVIF，单张上限 8 MiB。OWID 图片会请求有界宽度，避免缓存超大原图。
+- 图片写入 D1 object store；`article_figures` 同时保存原图 URL、alt、caption、尺寸、状态、错误和
+  `after_paragraph_position`。段落位置优先通过锚点文本匹配，失败时回退到原文索引。
+- 阅读接口只把当前登录者文章的图表返回给前端；图片代理接口同样校验文章所有权。
+- 单张下载失败仍保留失败记录；整个任务失败写入 `articles.figures_error`，不改变文章主状态。
+- 删除文章时会一并删除缓存图表对象；重新同步成功后会清理已经不再使用的旧对象。
 
 ### Translate
 
@@ -338,10 +410,25 @@ uploading → extracting → queued → translating → voicing → ready
 - `usage_ledger`
 - `file_objects`
 - `file_chunks`
+- `pronunciation_cache`
+- `discovery_sources`
+- `discovery_items`
+- `discovery_items_fts`
+- `discovery_query_cache`
+- `checkin_streak_baselines`
+- `article_figures`
 
 因为没有 R2，PDF、页面图片和音频被拆成 512 KiB BLOB，写入 `file_chunks`；元数据写入 `file_objects`。数据库字段仍沿用 `original_r2_key`、`r2_key`、`audio_r2_key` 旧命名，但它们目前表示 D1 object key，不代表 R2。多图导入时客户端先压缩再写入 D1，避免手机原图体积直接消耗数据库容量。
 
-删除文章时，应先删除这些 object keys，再删除 article；其余关系数据由外键级联清理。
+删除文章时，应先删除原文件、页面、音频和图表的全部 object keys，再删除 article；其余关系数据由
+外键级联清理。
+
+最近迁移的职责：
+
+- `0011_article_discovery.sql`：发现来源、Feed 条目、FTS5 搜索、中文查询缓存，以及网页文章来源字段。
+- `0012_discovery_health_environment.sql`：补充健康、环境发现来源和主题数据。
+- `0013_checkin_streak_baseline.sql`：为历史连续打卡天数增加可信锚点，避免旧数据缺失导致天数回退。
+- `0014_article_figures.sql`：图表元数据、同步状态，并把 `figures` 加入 Queue job step 约束。
 
 ## 11. 成本估算
 
@@ -385,6 +472,13 @@ uploading → extracting → queued → translating → voicing → ready
 
 文章与导入：
 
+- `GET /api/discovery`（`q`、`topic`、`cursor`）
+- `POST /api/discovery/sync`
+- `POST /api/discovery/:id/import`
+
+发现主题为 `world`、`technology`、`science`、`health`、`environment`、`culture`、`lifestyle`。商业、金融、市场和宏观经济内容在 Feed 解析阶段排除，查询阶段也会屏蔽遗留的 `business` 标签。
+
+连续打卡支持 `checkin_streak_baselines` 历史锚点。当前账号以 2026-08-12 为第 67 天；之后只有与锚点连续的真实每日打卡才会递增，断签后按常规规则归零。
 - `POST /api/imports`
 - `PUT /api/imports/:id/source`
 - `POST /api/imports/:id/pages`
@@ -393,6 +487,7 @@ uploading → extracting → queued → translating → voicing → ready
 - `GET /api/articles/:id`
 - `GET /api/articles/:id/source`
 - `GET /api/articles/:articleId/pages/:pageId`
+- `GET /api/articles/:articleId/figures/:figureId`
 - `DELETE /api/articles/:id`
 - 兼容接口：`PUT /api/articles/:id/review`
 - 兼容接口：`POST /api/articles/:id/confirm`
@@ -450,9 +545,10 @@ npm test
 npm run build
 ```
 
-当前 Vitest 有 23 项测试，覆盖预算日期、连续打卡、旧 WAV 连续音轨、CosyVoice SSE/时间戳映射、
-六级预热候选词清理/分组/限额，以及免费词典和韦氏词条解析。尚缺 API、Queue、Playwright 和真实
-WebKit 自动化测试。
+2026-09-01 实测 Vitest 为 10 个测试文件、48 项测试，全部通过。覆盖预算日期、连续打卡与历史锚点、
+旧 WAV 连续音轨、CosyVoice SSE/时间戳映射、六级预热候选词清理/分组/限额、免费词典与韦氏词条
+解析、阅读重点词、标题提取、发现 Feed/主题筛选，以及图表候选筛选和 OWID 图片 URL 归一化。
+尚缺完整 API、Queue、Playwright 和真实 WebKit 自动化测试。
 
 数据库迁移：
 
@@ -474,6 +570,8 @@ npx wrangler secret put BAILIAN_API_KEY
 npx wrangler secret put BAILIAN_COSY_VOICE_US
 npx wrangler secret put APP_PASSWORD
 npx wrangler secret put MERRIAM_WEBSTER_COLLEGIATE_KEY
+npx wrangler secret put YOUDAO_APP_ID
+npx wrangler secret put YOUDAO_APP_SECRET
 ```
 
 ## 16. 常用线上排障命令
@@ -552,13 +650,15 @@ npx wrangler deployments status
 
 按优先级排序：
 
-1. 在真实 iPhone Safari/PWA 上试听 Obsidian 全文语气及多个逐句跳转边界，记录需要微调的句子。
-2. 用真实 iPhone 再验证一次新 Cookie 一年保持登录。
-3. 增加登录、一步导入、Queue 恢复和阅读音频的集成测试。
-4. 将预算 UI 从美元估算改为人民币百炼实际计价。
-5. 增加管理页显示 D1 存储占用和预计还能保存几篇。
-6. 清理旧的人工 review/confirm 兼容代码。
-7. 如果未来确有多用户需求，再考虑 Cloudflare Access 或正式 OAuth；目前不要做微信/QQ 登录。
+1. 在真实 iPhone Safari/PWA 验证发现页、文章加入阅读、正文图表位置、图表点击和加载失败布局；重点
+   检查阅读页标题元信息在窄屏下始终保持单行、不拥挤。
+2. 观察至少两轮定时 Feed 同步和历史图表回填，确认失败不会阻塞文章阅读，且 D1 图表对象无重复增长。
+3. 在真实 iPhone Safari/PWA 上继续验证 Obsidian 全文语气及多个逐句跳转边界。
+4. 增加登录、发现页导入、图表代理、一步导入、Queue 恢复和阅读音频的集成测试。
+5. 将预算 UI 从美元估算改为人民币百炼实际计价。
+6. 增加管理页显示 D1 存储占用和预计还能保存几篇。
+7. 清理旧的人工 review/confirm 兼容代码。
+8. 如果未来确有多用户需求，再考虑 Cloudflare Access 或正式 OAuth；目前不要做微信/QQ 登录。
 
 ## 19. 新对话交接提示词
 
@@ -566,7 +666,8 @@ npx wrangler deployments status
 
 ```text
 请先完整阅读 C:\Users\zhangjinglong.TONGHAO\Documents\English-Reading\PROJECT_HANDOFF.md，
-再检查当前 git status 和线上 Cloudflare 状态。继续维护 The Daily Margin 项目。
+再检查当前 git status 和线上 Cloudflare 状态。继续维护“每日外刊（The Daily Margin）”项目。
 不要在代码或回复中泄露百炼 API Key；保留现有用户数据；修改后运行 typecheck、test、build，
-涉及线上功能时再部署。当前最高优先级是验证 Obsidian 全文朗读的真实听感和逐句跳转边界。
+涉及线上功能时再部署。开发事实和交接决策以本文件为主，README 只作快速入口；新增功能、迁移或
+重要产品决策时同步更新本文件。当前最高优先级是真实 iPhone 上的发现页、图表和窄屏阅读布局回归。
 ```
